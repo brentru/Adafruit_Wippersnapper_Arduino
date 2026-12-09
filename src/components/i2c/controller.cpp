@@ -127,14 +127,7 @@ static const std::map<std::string, FnCreateI2CSensorDriver> I2cFactorySensor = {
         const char *driver_name) -> drvBase * {
        return new drvTmp119(i2c, addr, mux_channel, driver_name);
      }},
-    // Component id in Wippersnapper_Components is "vcnl4030"; the legacy
-    // misspelling ("vncl") is also registered to match existing sibling keys.
     {"vcnl4030",
-     [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
-        const char *driver_name) -> drvBase * {
-       return new drvVcnl4030(i2c, addr, mux_channel, driver_name);
-     }},
-    {"vncl4030",
      [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
         const char *driver_name) -> drvBase * {
        return new drvVcnl4030(i2c, addr, mux_channel, driver_name);
@@ -153,11 +146,6 @@ static const std::map<std::string, FnCreateI2CSensorDriver> I2cFactorySensor = {
      [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
         const char *driver_name) -> drvBase * {
        return new drvBme680(i2c, addr, mux_channel, driver_name);
-     }},
-    {"BMP280",
-     [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
-        const char *driver_name) -> drvBase * {
-       return new drvBmp3xx(i2c, addr, mux_channel, driver_name);
      }},
     {"bmp388",
      [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
@@ -452,32 +440,25 @@ static const std::map<std::string, FnCreateI2CSensorDriver> I2cFactorySensor = {
         const char *driver_name) -> drvBase * {
        return new drvTsl2591(i2c, addr, mux_channel, driver_name);
      }},
-    {"vncl4020",
+    {"vcnl4020",
      [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
         const char *driver_name) -> drvBase * {
-       return new drvVncl4020(i2c, addr, mux_channel, driver_name);
+       return new drvVcnl4020(i2c, addr, mux_channel, driver_name);
      }},
     {"veml7700",
      [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
         const char *driver_name) -> drvBase * {
        return new drvVeml7700(i2c, addr, mux_channel, driver_name);
      }},
-    {"vncl4040",
+    {"vcnl4040",
      [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
         const char *driver_name) -> drvBase * {
-       return new drvVncl4040(i2c, addr, mux_channel, driver_name);
+       return new drvVcnl4040(i2c, addr, mux_channel, driver_name);
      }},
-    // Component id in Wippersnapper_Components is "vcnl4200"; the legacy
-    // misspelling ("vncl") is also registered to match existing sibling keys.
     {"vcnl4200",
      [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
         const char *driver_name) -> drvBase * {
-       return new drvVncl4200(i2c, addr, mux_channel, driver_name);
-     }},
-    {"vncl4200",
-     [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
-        const char *driver_name) -> drvBase * {
-       return new drvVncl4200(i2c, addr, mux_channel, driver_name);
+       return new drvVcnl4200(i2c, addr, mux_channel, driver_name);
      }},
     {"vl53l0x",
      [](TwoWire *i2c, uint16_t addr, uint32_t mux_channel,
@@ -536,8 +517,22 @@ I2cController::I2cController() { _i2c_model = new I2cModel(); }
     @brief  I2cController destructor
 */
 I2cController::~I2cController() {
+  RemoveAll();
   if (_i2c_model)
     delete _i2c_model;
+}
+
+/*!
+    @brief  Removes every I2C driver and MUX, as a checkin that applies its
+            response in full re-adds them. The buses are kept, other
+            components may hold them.
+*/
+void I2cController::RemoveAll() {
+  for (drvBase *driver : _i2c_drivers)
+    delete driver;
+  _i2c_drivers.clear();
+  for (I2cHardware *bus : _i2c_buses)
+    bus->RemoveMux();
 }
 
 /*!
@@ -590,6 +585,13 @@ bool I2cController::Router(pb_istream_t *stream) {
     return false;
   }
 
+  // A component change the saved checkin response may not have, see
+  // CheckinModel::NoteStandaloneChange()
+  if (b2d.which_payload == ws_i2c_B2D_add_tag ||
+      b2d.which_payload == ws_i2c_B2D_remove_tag ||
+      b2d.which_payload == ws_i2c_B2D_modify_tag)
+    CheckinModel::NoteStandaloneChange(ws_signal_BrokerToDevice_i2c_tag);
+
   // Route based on payload type
   bool res = false;
   switch (b2d.which_payload) {
@@ -616,6 +618,20 @@ bool I2cController::Router(pb_istream_t *stream) {
   case ws_i2c_B2D_remove_tag:
     res = Handle_Remove(&b2d.payload.remove);
     break;
+  case ws_i2c_B2D_modify_tag: {
+    // Decode the Modify as a standalone message so the callbacks on the nested
+    // Add's settings map survive (same reason as the Add case above).
+    ws_i2c_Modify modify = ws_i2c_Modify_init_zero;
+    _i2c_model->SetupAddDecodeCallbacks(&modify.add);
+    if (!ws_pb_decode_oneof_submsg(&saved_stream, ws_i2c_B2D_modify_tag,
+                                   ws_i2c_Modify_fields, &modify)) {
+      Ws->error_handler->publishComponentError(
+          modify.add.descriptor, "Failed to decode I2C modify message!");
+      return false;
+    }
+    res = Handle_Modify(&modify);
+    break;
+  }
   default:
     WS_DEBUG_PRINTLN("[i2c] WARNING: Unsupported I2C payload");
     res = false;
@@ -623,6 +639,33 @@ bool I2cController::Router(pb_istream_t *stream) {
   }
 
   return res;
+}
+
+/*!
+    @brief    Implements handling for an I2C Modify message, a Remove of the
+              old component followed by an Add of the new one.
+    @param    msg
+              Pointer to the I2C Modify message.
+    @returns  True if the new component was added, False otherwise. A failed
+              Remove is reported but does not prevent the Add, since the old
+              component may no longer exist (e.g. after a reboot).
+*/
+bool I2cController::Handle_Modify(ws_i2c_Modify *msg) {
+  if (msg == nullptr) {
+    return false;
+  }
+  // Bail before removing anything if there is no Add to replace it with.
+  if (!msg->has_add) {
+    WS_DEBUG_PRINTLN("[i2c] ERROR: I2C modify message has no add!");
+    Ws->error_handler->publishComponentError(
+        msg->has_remove ? msg->remove.descriptor : ws_i2c_Descriptor{},
+        "Modify requires an Add, nothing was removed");
+    return false;
+  }
+  if (msg->has_remove && !Handle_Remove(&msg->remove)) {
+    WS_DEBUG_PRINTLN("[i2c] WARNING: Remove failed in modify, adding anyway");
+  }
+  return Handle_Add(&msg->add);
 }
 
 /*!
@@ -650,6 +693,11 @@ bool I2cController::Handle_Add(ws_i2c_Add *msg) {
         msg->descriptor, "Invalid device address in I2C add message!");
     return false;
   }
+  if (!drvBase::ValidateSensorTypes(msg->types, msg->types_count)) {
+    Ws->error_handler->publishComponentError(
+        msg->descriptor, "Unspecified sensor type in I2C add message!");
+    return false;
+  }
 
   // Parse out device name and descriptor
   char name[16];
@@ -666,7 +714,10 @@ bool I2cController::Handle_Add(ws_i2c_Add *msg) {
   bool use_mux = (descriptor.address_space.mux_address != 0x00);
 
   // Attempt to remove any existing driver at this address (or mux_channel).
-  RemoveDriver(descriptor.address, descriptor.address_space.mux_channel);
+  RemoveDriver(descriptor.address, descriptor.address_space.pin_scl,
+               descriptor.address_space.pin_sda,
+               descriptor.address_space.mux_address,
+               descriptor.address_space.mux_channel);
 
   // Attempt to find/create the I2C bus specified by the device descriptor
   I2cHardware *bus = findOrCreateBus(descriptor.address_space.pin_scl,
@@ -708,7 +759,11 @@ bool I2cController::Handle_Add(ws_i2c_Add *msg) {
   if (use_mux) {
     if (bus->HasMux()) {
       bus->ClearMuxChannel();
-      bus->SelectMuxChannel(descriptor.address_space.mux_channel);
+      if (!bus->SelectMuxChannel(descriptor.address_space.mux_channel)) {
+        Ws->error_handler->publishComponentError(
+            descriptor, "Invalid MUX channel, exceeds MUX's channel count!");
+        return false;
+      }
     } else {
       Ws->error_handler->publishComponentError(descriptor,
                                                "No MUX found on bus!");
@@ -843,22 +898,16 @@ bool I2cController::Handle_Probe(pb_istream_t *stream) {
   for (size_t i = 0; i < spaces_count; i++) {
     ws_i2c_AddressSpaceResult *result = _i2c_model->GetNextProbedResult();
     if (result == nullptr) {
-      ws_i2c_Descriptor desc = {};
-      desc.has_address_space = true;
-      desc.address_space = spaces[i];
-      Ws->error_handler->publishComponentError(
-          desc, "Too many address spaces to probe!");
+      Ws->error_handler->publishDeviceError(
+          spaces[i], "Too many address spaces to probe!");
       break;
     }
 
     // Find or create the bus for this address space
     I2cHardware *bus = findOrCreateBus(spaces[i].pin_scl, spaces[i].pin_sda);
     if (bus == nullptr) {
-      ws_i2c_Descriptor desc = {};
-      desc.has_address_space = true;
-      desc.address_space = spaces[i];
-      Ws->error_handler->publishComponentError(
-          desc, "Failed to find or create I2C bus!");
+      Ws->error_handler->publishDeviceError(
+          spaces[i], "Failed to find or create I2C bus!");
       continue;
     }
 
@@ -867,11 +916,8 @@ bool I2cController::Handle_Probe(pb_istream_t *stream) {
     uint32_t *found_buf = _i2c_model->GetFoundAddressBuf(result_idx);
     size_t *found_count = _i2c_model->GetFoundAddressCount(result_idx);
     if (found_buf == nullptr || found_count == nullptr) {
-      ws_i2c_Descriptor desc = {};
-      desc.has_address_space = true;
-      desc.address_space = spaces[i];
-      Ws->error_handler->publishComponentError(
-          desc, "Internal error: probe buffer overflow!");
+      Ws->error_handler->publishDeviceError(
+          spaces[i], "Internal error: probe buffer overflow!");
       continue;
     }
 
@@ -879,11 +925,8 @@ bool I2cController::Handle_Probe(pb_istream_t *stream) {
     ws_i2c_probe_err_t probe_err = bus->ProbeAddresses(
         &spaces[i], addresses, addresses_count, result, found_buf, found_count);
     if (probe_err != WS_I2C_PROBE_OK) {
-      ws_i2c_Descriptor desc = {};
-      desc.has_address_space = true;
-      desc.address_space = spaces[i];
-      Ws->error_handler->publishComponentError(
-          desc, I2cHardware::ProbeErrorToString(probe_err));
+      Ws->error_handler->publishDeviceError(
+          spaces[i], I2cHardware::ProbeErrorToString(probe_err));
       continue;
     }
 
@@ -932,19 +975,24 @@ bool I2cController::Handle_Remove(ws_i2c_Remove *msg) {
     return false;
   }
 
-  // Removing the MUX itself — tear down all devices on it first
+  // Removing the MUX itself — tear down all devices on it first. Match on
+  // each driver's stored MUX address and bus pins rather than scanning the
+  // channels: main-bus devices answer on every channel, and children that
+  // aren't responding right now would be missed by a scan.
   if (msg->descriptor.address == msg->descriptor.address_space.mux_address) {
-    for (uint8_t ch = 0; ch < bus->GetMuxMaxChannels(); ch++) {
-      ws_i2c_AddressSpace mux_space = msg->descriptor.address_space;
-      mux_space.mux_address = msg->descriptor.address;
-      mux_space.mux_channel = ch;
-      ws_i2c_AddressSpaceResult result = {};
-      uint32_t found_buf[112];
-      size_t found_count = 0;
-      bus->ProbeAddresses(&mux_space, nullptr, 0, &result, found_buf,
-                          &found_count);
-      for (size_t j = 0; j < found_count; j++) {
-        (void)RemoveDriver(found_buf[j], ch);
+    std::vector<drvBase *>::iterator it = _i2c_drivers.begin();
+    while (it != _i2c_drivers.end()) {
+      drvBase *driver = *it;
+      if (driver != nullptr &&
+          driver->GetMuxAddress() == msg->descriptor.address &&
+          strcmp(driver->GetPinSCL(), msg->descriptor.address_space.pin_scl) ==
+              0 &&
+          strcmp(driver->GetPinSDA(), msg->descriptor.address_space.pin_sda) ==
+              0) {
+        it = _i2c_drivers.erase(it);
+        delete driver;
+      } else {
+        ++it;
       }
     }
     bus->RemoveMux();
@@ -952,6 +1000,9 @@ bool I2cController::Handle_Remove(ws_i2c_Remove *msg) {
   } else if (msg->descriptor.address_space.mux_address != 0) {
     bus->SelectMuxChannel(msg->descriptor.address_space.mux_channel);
     if (!RemoveDriver(msg->descriptor.address,
+                      msg->descriptor.address_space.pin_scl,
+                      msg->descriptor.address_space.pin_sda,
+                      msg->descriptor.address_space.mux_address,
                       msg->descriptor.address_space.mux_channel)) {
       Ws->error_handler->publishComponentError(
           msg->descriptor, "Failed to remove I2C device from MUX channel");
@@ -959,7 +1010,11 @@ bool I2cController::Handle_Remove(ws_i2c_Remove *msg) {
     }
     // Removing a device on the bare bus
   } else {
-    if (!RemoveDriver(msg->descriptor.address)) {
+    // mux_address is 0 here, so RemoveDriver only matches main-bus drivers
+    // and ignores the channel
+    if (!RemoveDriver(msg->descriptor.address,
+                      msg->descriptor.address_space.pin_scl,
+                      msg->descriptor.address_space.pin_sda, 0)) {
       Ws->error_handler->publishComponentError(
           msg->descriptor, "Failed to remove I2C device from bus");
       return false;
@@ -1236,17 +1291,37 @@ bool I2cController::InitMux(I2cHardware *bus, const char *name,
     @brief  Removes an I2C driver from the controller and frees memory.
     @param    address
                 The desired I2C device's address.
+    @param    pin_scl
+                The SCL pin name of the bus the device is on.
+    @param    pin_sda
+                The SDA pin name of the bus the device is on.
+    @param    mux_address
+                The MUX address the device sits behind, or 0 for a device
+                on the main bus.
     @param    mux_channel
                 The MUX channel (use 0xFFFFFFFF to match any channel).
+                Ignored when mux_address is 0.
     @returns True if the driver was removed, False otherwise.
 */
-bool I2cController::RemoveDriver(uint32_t address, uint32_t mux_channel) {
+bool I2cController::RemoveDriver(uint32_t address, const char *pin_scl,
+                                 const char *pin_sda, uint32_t mux_address,
+                                 uint32_t mux_channel) {
   for (drvBase *driver : _i2c_drivers) {
     if (driver == nullptr)
       continue;
     if (driver->GetAddress() != address)
       continue;
-    if (driver->GetMuxChannel() != mux_channel)
+    // Only match drivers on the same bus
+    if (strcmp(driver->GetPinSCL(), pin_scl) != 0 ||
+        strcmp(driver->GetPinSDA(), pin_sda) != 0)
+      continue;
+    // Main-bus drivers store mux address 0, MUX children store the MUX's
+    // address - this keeps the two address spaces apart
+    if (driver->GetMuxAddress() != mux_address)
+      continue;
+    // The channel only means something when the device is behind a MUX
+    if (mux_address != 0 && mux_channel != WS_I2C_MUX_CHANNEL_ANY &&
+        driver->GetMuxChannel() != mux_channel)
       continue;
 
     std::vector<drvBase *>::iterator it =

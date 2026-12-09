@@ -16,6 +16,16 @@
 #ifndef WS_BOARDS_H
 #define WS_BOARDS_H
 
+// arduino-pico defines ARDUINO_ARCH_RP2040 for both the RP2040 and the
+// RP2350, and marks the RP2350 with PICO_RP2350 (from its
+// lib/rp2350/platform_def.txt, for Arduino IDE and PlatformIO builds alike).
+// Nothing defines ARDUINO_ARCH_RP2350, which the RP2350 sleep and watchdog
+// code is guarded on, so without this it never compiled.
+#if defined(ARDUINO_ARCH_RP2040) && defined(PICO_RP2350) &&                    \
+    !defined(ARDUINO_ARCH_RP2350)
+#define ARDUINO_ARCH_RP2350 ///< RP2350 build of arduino-pico
+#endif
+
 #if defined(ADAFRUIT_PYPORTAL)
 #define BOARD_ID "pyportal-tinyusb"
 #define USE_TINYUSB
@@ -50,6 +60,15 @@
 #define STATUS_NEOPIXEL_PIN 45
 #define STATUS_NEOPIXEL_NUM 1
 #define USE_PSRAM ///< Board has PSRAM, use it for dynamic memory allocation
+#elif defined(ARDUINO_ESP32S3_DEV)
+#define BOARD_ID "esp32s3-devkitc-1-n8"
+#define USE_TINYUSB
+#define USE_STATUS_NEOPIXEL
+#define STATUS_NEOPIXEL_PIN 48
+#define STATUS_NEOPIXEL_NUM 1
+#ifdef BOARD_HAS_PSRAM
+#define USE_PSRAM ///< Board has PSRAM, use it for dynamic memory allocation
+#endif
 #elif defined(ARDUINO_METRO_ESP32S3)
 #define BOARD_ID "metroesp32s3"
 #define USE_TINYUSB
@@ -154,6 +173,19 @@
 #define STATUS_NEOPIXEL_PIN PIN_NEOPIXEL
 #define STATUS_NEOPIXEL_NUM 1
 #define BOOT_BUTTON 0
+#elif defined(WS_DFROBOT_BEETLE_ESP32C3)
+// Note: this board reuses a generic preprocessor define
+// espressif/arduino-esp32@fcd4799c6de6eb5a5a8eba94818adf770238ecc0
+// rather than creating one unique to the device.
+#define BOARD_ID "dfrobot-beetle-esp32c3"
+#define USE_LITTLEFS
+#define USE_STATUS_LED
+#define STATUS_LED_PIN LED_BUILTIN
+#elif defined(ARDUINO_ESP32C3_DEV)
+#define BOARD_ID "dfrobot-beetle-esp32c3"
+#define USE_LITTLEFS
+#define USE_STATUS_LED
+#define STATUS_LED_PIN LED_BUILTIN
 #elif defined(ARDUINO_ESP8266_ADAFRUIT_HUZZAH)
 #define BOARD_ID "feather-esp8266"
 #define USE_LITTLEFS
@@ -171,6 +203,24 @@
 #define USE_LITTLEFS
 #define USE_STATUS_LED
 #define STATUS_LED_PIN 13
+#elif defined(ARDUINO_SPARKLEMOTION_ESP32)
+#define BOARD_ID "sparklemotion-esp32"
+#define USE_LITTLEFS
+#define USE_STATUS_NEOPIXEL
+#define STATUS_NEOPIXEL_PIN PIN_NEOPIXEL
+#define STATUS_NEOPIXEL_NUM 1
+#elif defined(ARDUINO_SPARKLEMOTIONMINI_ESP32)
+#define BOARD_ID "sparklemotionmini-esp32"
+#define USE_LITTLEFS
+#define USE_STATUS_NEOPIXEL
+#define STATUS_NEOPIXEL_PIN PIN_NEOPIXEL
+#define STATUS_NEOPIXEL_NUM 1
+#elif defined(ARDUINO_SPARKLEMOTIONSTICK_ESP32)
+#define BOARD_ID "sparklemotionstick-esp32"
+#define USE_LITTLEFS
+#define USE_STATUS_NEOPIXEL
+#define STATUS_NEOPIXEL_PIN PIN_NEOPIXEL
+#define STATUS_NEOPIXEL_NUM 1
 #elif defined(ARDUINO_ESP32_DEV) || defined(ESP32_DEV)
 #define BOARD_ID "feather-esp32"
 #define USE_STATUS_LED
@@ -209,6 +259,13 @@
 #define USE_TINYUSB
 #define USE_STATUS_LED
 #define STATUS_LED_PIN 64
+#elif defined(ARDUINO_XIAO_ESP32S3)
+#define BOARD_ID "xiao-esp32s3"
+#define BOARD_HAS_PSRAM
+#define USE_PSRAM
+#define USE_TINYUSB
+#define USE_STATUS_LED
+#define STATUS_LED_PIN LED_BUILTIN
 #elif defined(ARDUINO_RASPBERRY_PI_PICO)
 #define BOARD_ID "rpi-pico"
 #define USE_TINYUSB
@@ -252,6 +309,15 @@
 #define USE_STATUS_NEOPIXEL
 #define STATUS_NEOPIXEL_PIN PIN_NEOPIXEL
 #define STATUS_NEOPIXEL_NUM 1
+#elif defined(ARDUINO_DFROBOT_FIREBEETLE_2_ESP32C5)
+#define BOARD_ID "dfrobot-firebeetle2-esp32c5" ///< Board ID
+#define USE_LITTLEFS               ///< Use LittleFS for provisioning
+#define USE_STATUS_LED             ///< Single-colour onboard LED
+#define STATUS_LED_PIN LED_BUILTIN ///< GPIO15/D13, shared with GDI LCD_BL
+#define BOOT_BUTTON 28             ///< BOOT button (GPIO28)
+#ifdef BOARD_HAS_PSRAM
+#define USE_PSRAM ///< Board has PSRAM, use it for dynamic memory allocation
+#endif
 #elif defined(ARDUINO_ADAFRUIT_QUALIA_S3_RGB666)
 #define BOARD_ID "qualia-s3-rgb666"
 #define USE_TINYUSB
@@ -265,8 +331,35 @@
 // The on-board ST7789 (170x320, 8-bit i8080 parallel) is fully described by
 // the ws.display.Add protobuf: data/cs/dc/rst/write/read via
 // I8080PinDescriptor, backlight via Add.backlight (BacklightConfig), and the
-// panel power-enable rail via Add.power (a prerequisite ws.digitalio.Add) —
+// panel power-enable rail via Add.power (a prerequisite ws.digital.Add) —
 // no board-hardcoded display pins here.
+#elif defined(WS_LILYGO_T_DONGLE_C5)
+#define BOARD_ID "lilygo-t-dongle-c5" ///< Board ID
+#define USE_LITTLEFS                  ///< Use LittleFS for provisioning
+#define USE_STATUS_DOTSTAR            ///< Onboard RGB LED is an APA102/DotStar
+#define STATUS_DOTSTAR_PIN_DATA 5     ///< DotStar Data Pin (LED_DI)
+#define STATUS_DOTSTAR_PIN_CLK 4      ///< DotStar Clock Pin (LED_CI)
+#define STATUS_DOTSTAR_NUM 1          ///< Number of DotStar LEDs
+#define STATUS_DOTSTAR_COLOR_ORDER DOTSTAR_BGR ///< DotStar Color Order
+#define BOOT_BUTTON 28                         ///< Normalized boot button pin
+#ifdef BOARD_HAS_PSRAM
+#define USE_PSRAM ///< Board has PSRAM, use it for dynamic memory allocation
+#endif
+#elif defined(WS_ESPRESSIF_ESP32C5_DEVKITC_1_N8R4) ||                          \
+    defined(ARDUINO_ESP32C5_DEV)
+// Fallback: boards without a boards.txt entry of their own (e.g. the T-Dongle
+// C5) build with the generic Espressif esp32c5 board, so ARDUINO_ESP32C5_DEV is
+// not unique. They get a WS_ define from boards.local.txt (Arduino) or
+// build_flags (PlatformIO); without one, assume Espressif's own devkit.
+#define BOARD_ID "esp32c5-devkitc-1-n8r4"
+#define USE_LITTLEFS
+#define USE_STATUS_NEOPIXEL
+#define STATUS_NEOPIXEL_PIN PIN_RGB_LED
+// PIN_RGB_LED = 27, or GPIO_NUM+27 if using RGBwrite()
+#define STATUS_NEOPIXEL_NUM 1
+#ifdef BOARD_HAS_PSRAM
+#define USE_PSRAM ///< Board has PSRAM, use it for dynamic memory allocation
+#endif
 #else
 #warning "Board type not identified within ws_boards.h!"
 #endif

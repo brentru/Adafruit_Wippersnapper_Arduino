@@ -1,0 +1,451 @@
+# SPDX-FileCopyrightText: Brent Rubell for Adafruit Industries, 2026
+#
+# SPDX-License-Identifier: MIT
+#
+# HIL CI: builds every board listed in hil/hil-boards.json, then flashes each
+# board with this run's build (the hil-firmware-<board> artifact) on the
+# self-hosted HIL runner (label: ws-hil-01) and runs the hil/firmware pytest
+# suite against it. A board's firmware_dir in hil-boards.json is only used for
+# local pytest runs, never by CI.
+#
+# Every run starts with the board's smoke_tests (hil-boards.json): a few
+# quick tests that touch the whole stack, in order: protobuf bundle
+# version, WiFi, MQTT, checkin, every component added at once. If they fail, the rest is
+# skipped, so a broken build goes red in minutes. Then one of three suites
+# (worked out once, in hil-matrix):
+#   api     - the board's api_tests, which test the firmware's API against
+#             ProtoMQ. Runs on every pull request.
+#   full    - api_tests, then system_tests, which reprovision and reflash
+#             the board for every test, so they take much longer. Runs when
+#             a release is published, or by hand: Actions -> Run workflow ->
+#             suite "full", or `gh workflow run build-hil.yml -f suite=full
+#             --ref <branch>`.
+#   nightly - nightly_tests, one test per component: the nightly canary.
+#             nightly-hil.yml (on the default branch, where schedules run)
+#             dispatches it with firmware_repo/firmware_ref set, so the
+#             latest adafruit/migrate-api-v2 is built and tested with this
+#             ref's tests.
+#
+# firmware_repo/firmware_ref (manual runs only) build the firmware from
+# another repo or ref; the tests always come from this run's ref.
+#
+# The HIL_* credentials (see hil/firmware/conftest.py) are sourced from
+# ~/.config/hil/creds.env on the HIL host, the same file ~/.bashrc loads for
+# manual runs.
+name: WipperSnapper HIL CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "api = api_tests; full = api_tests + system_tests (release suite); nightly = nightly_tests (canary). smoke_tests always run first."
+        type: choice
+        options: [api, full, nightly]
+        default: api
+      firmware_repo:
+        description: "Build the firmware from this repo (owner/name); blank = this repo"
+        required: false
+        default: ""
+      firmware_ref:
+        description: "Build the firmware from this ref (branch, tag or SHA); blank = this run's ref"
+        required: false
+        default: ""
+  pull_request:
+  release:
+    types: [published]
+
+# No job needs more than read access: checkout, actions/cache, and artifact
+# upload/download within the same run all work with contents: read.
+permissions:
+  contents: read
+
+jobs:
+  hil-matrix:
+    name: 📋HIL board matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.boards.outputs.matrix }}
+      suite: ${{ steps.suite.outputs.suite }}
+    steps:
+      # The suite to run after smoke, for every event: manual runs pick it,
+      # releases run full, pull requests run api.
+      - name: Pick the suite
+        id: suite
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_SUITE: ${{ inputs.suite }}
+        run: |
+          case "$EVENT" in
+            workflow_dispatch) suite="${INPUT_SUITE:-api}" ;;
+            release)           suite=full ;;
+            *)                 suite=api ;;
+          esac
+          echo "suite=$suite"
+          echo "suite=$suite" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: hil
+      - name: Read hil-boards.json
+        id: boards
+        working-directory: hil
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          from hil_board_utils import ESP_BOOTLOADER_OFFSETS
+
+          data = json.load(open("hil-boards.json"))
+          entries = data if isinstance(data, list) else [data]
+          if not entries:
+              sys.exit("hil-boards.json lists no boards")
+          matrix = []
+          for e in entries:
+              chip = e.get("chip")
+              if chip not in ESP_BOOTLOADER_OFFSETS:
+                  sys.exit(f"board '{e.get('board')}': unknown chip {chip!r}")
+              matrix.append({"board": e["board"], "chip": chip,
+                             "offset": hex(ESP_BOOTLOADER_OFFSETS[chip])})
+          print(json.dumps(matrix, indent=2))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps(matrix)}\n")
+          EOF
+
+  build:
+    name: 🏗️${{ matrix.board }}
+    needs: hil-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.hil-matrix.outputs.matrix) }}
+    steps:
+      # The firmware's source: this run's ref, or firmware_repo/firmware_ref
+      # on a manual (e.g. nightly) run.
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.firmware_repo || github.repository }}
+          ref: ${{ inputs.firmware_ref || '' }}
+      - name: Firmware source
+        env:
+          FW_REPO: ${{ inputs.firmware_repo || github.repository }}
+        run: |
+          git log -1 --format="firmware source: $FW_REPO @ %h %s"
+      # Rebuild only when a source file under src/ changed: the finished
+      # firmware is cached by a hash of src/**/*.{cpp,c,h}. Bump the vN in the
+      # key to force a rebuild after other build inputs change.
+      - name: Restore cached HIL firmware
+        id: fw-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: hil-fw
+          key: hil-fw-v2-${{ matrix.board }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.c', 'src/**/*.h') }}
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Get WipperSnapper version
+        run: |
+          git fetch --prune --unshallow --tags
+          git describe --dirty --tags --always
+          echo >>$GITHUB_ENV WS_VERSION=$(git describe --dirty --tags --always)
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: adafruit/ci-arduino
+          ref: ci-wippersnapper
+          path: ci
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Checkout Board Definitions
+        uses: actions/checkout@v7
+        with:
+          repository: adafruit/Wippersnapper_Boards
+          path: ws-boards
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Install CI-Arduino
+        run: bash ci/actions_install.sh
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Install extra Arduino libraries
+        run: |
+          git clone --quiet https://github.com/pstolarz/Arduino-Temperature-Control-Library.git /home/runner/Arduino/libraries/Arduino-Temperature-Control-Library
+          git clone --quiet https://github.com/pstolarz/OneWireNg.git /home/runner/Arduino/libraries/OneWireNg
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Download stable Nanopb
+        id: download-nanopb
+        continue-on-error: true
+        run: |
+          wget https://jpa.kapsi.fi/nanopb/download/nanopb-0.4.9.2.tar.gz
+      - if: ${{ steps.fw-cache.outputs.cache-hit != 'true' && (failure() || steps.download-nanopb.outcome != 'success') }}
+        name: Restore cached nanopb
+        id: cache-nanopb-restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ./nanopb-0.4.9.2.tar.gz
+          key: nanopb-0.4.9.2.tar.gz
+      - if: ${{ steps.fw-cache.outputs.cache-hit != 'true' && (steps.download-nanopb.outcome == 'success') }}
+        name: Save nanopb to cache
+        id: cache-nanopb-save
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ./nanopb-0.4.9.2.tar.gz
+          key: nanopb-0.4.9.2.tar.gz
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Install stable Nanopb
+        run: |
+          tar -xf nanopb-0.4.9.2.tar.gz
+          # Copy files to WipperSnapper's src/nanopb directory
+          cp nanopb/pb_common.* nanopb/pb_encode.* nanopb/pb_decode.* src/nanopb
+          mv nanopb/pb.h src/nanopb/nanopb.pb.h
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Install Dependencies
+        run: |
+          pip install esptool==4.6
+      # wippersnapper.h includes this header when present; WS_HIL_BUILD keeps
+      # nearby WiFi scan results out of the (public) HIL serial logs.
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Generate HIL config header
+        run: echo '#define WS_HIL_BUILD' > src/ws_hil_config.h
+      # src/ws_version.h (build ID, proto version), same as build-migrate-api-v2.yml.
+      # Optional for the build (src/ uses __has_include), so this doesn't touch the
+      # cache key, which hashes src/ before any generated header exists.
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Generate build ID
+        env:
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 generate_ws_version.py ${PR_SHA:+--sha "$PR_SHA"}
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: build ${{ matrix.board }}
+        run: python3 ci/build_platform.py ${{ matrix.board }} --build_timeout 48000
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Check artifacts
+        run: |
+          ls examples/Wippersnapper_demo/build/*
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Rename build artifacts to reflect the platform name
+        run: |
+          mv examples/Wippersnapper_demo/build/*/Wippersnapper_demo.ino.bin wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.bin
+          mv examples/Wippersnapper_demo/build/*/Wippersnapper_demo.ino.bootloader.bin wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.bootloader.bin
+          mv examples/Wippersnapper_demo/build/*/Wippersnapper_demo.ino.partitions.bin wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.partitions.bin
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Check boot_app0 file existence (esp32 built from core, not-source)
+        id: check_files
+        uses: andstor/file-existence-action@v3
+        with:
+          files: "/home/runner/.arduino15/packages/esp32/hardware/esp32/*/tools/partitions/boot_app0.bin"
+      - if: ${{ steps.fw-cache.outputs.cache-hit != 'true' && (steps.check_files.outputs.files_exists == 'true') }}
+        name: boot_app0 file from arduino-cli core
+        run: mv /home/runner/.arduino15/packages/esp32/hardware/esp32/*/tools/partitions/boot_app0.bin wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.boot_app0.bin
+      - if: ${{ steps.fw-cache.outputs.cache-hit != 'true' && (steps.check_files.outputs.files_exists == 'false') }}
+        name: boot_app0 file from esp32 source bsp
+        run: mv /home/runner/Arduino/hardware/espressif/esp32/tools/partitions/boot_app0.bin wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.boot_app0.bin
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Get Board Flash Parameters
+        id: get_board_json
+        run: |
+          board_name=${{ matrix.board }}
+          # Remove '_noota' suffix if present
+          board_name=${board_name%_noota}
+          # Remove 'wippersnapper_' prefix if present
+          board_name=${board_name#wippersnapper_}
+          content=$(cat ws-boards/boards/${board_name//_/-}/definition.json)
+          {
+            echo 'boardJson<<EOF'
+            echo $content
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
+      - if: steps.fw-cache.outputs.cache-hit != 'true'
+        name: Create combined binary using Esptool merge_bin
+        run: |
+          mkdir -p hil-fw
+          python3 -m esptool --chip ${{fromJson(steps.get_board_json.outputs.boardJson).esptool.chip}} merge_bin \
+            --flash_mode ${{fromJson(steps.get_board_json.outputs.boardJson).esptool.flashMode}} \
+            --flash_freq ${{fromJson(steps.get_board_json.outputs.boardJson).esptool.flashFreq}} \
+            --flash_size ${{fromJson(steps.get_board_json.outputs.boardJson).esptool.flashSize}} \
+            -o hil-fw/wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.combined.bin \
+            ${{ matrix.offset }} wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.bootloader.bin \
+            0x8000 wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.partitions.bin \
+            0xe000 wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.boot_app0.bin \
+            0x10000 wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.bin
+          cp wippersnapper.${{ matrix.board }}.littlefs.${{ env.WS_VERSION }}.partitions.bin hil-fw/
+      - name: Save HIL firmware to cache
+        if: steps.fw-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: hil-fw
+          # The key hashed before the build: the nanopb step writes into src/.
+          key: ${{ steps.fw-cache.outputs.cache-primary-key }}
+      - name: Upload HIL firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: hil-firmware-${{ matrix.board }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            hil-fw/*.combined.bin
+            hil-fw/*.partitions.bin
+
+  hil-test:
+    name: 🧪HIL ${{ matrix.board }} (${{ needs.hil-matrix.outputs.suite }})
+    # Flashes this run's build. needs waits for the whole build matrix, so
+    # one board's failed build skips HIL for every board.
+    needs: [hil-matrix, build]
+    # Only the brentru fork has the ws-hil-01 runner, and fork PRs must not
+    # run their code on it.
+    if: >-
+      github.repository == 'brentru/Adafruit_Wippersnapper_Arduino' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, ws-hil-01]
+    # Provisional cap: the full suite's length isn't measured yet; tighten
+    # once known. Counts each board's runtime on the runner, not queue time.
+    timeout-minutes: 120
+    # Queue on the bench only: builds of a newer push run right away, and only
+    # this job waits. One group per PR and board (per ref for releases and
+    # manual runs), so a new push replaces only that PR's older pending
+    # hil-test, never another PR's, and the board in the group keeps matrix
+    # entries from replacing each other. The single ws-hil-01 runner is what
+    # serializes jobs on the one set of physical boards; each hil-test job
+    # refreshes its repos and tests in one job, so runs can't interleave. A
+    # second runner with the ws-hil-01 label would let two runs share the
+    # boards. cancel-in-progress stays false so a board is never cut off
+    # mid-flash.
+    concurrency:
+      group: hil-test-${{ github.event.pull_request.number || github.ref }}-${{ matrix.board }}
+      cancel-in-progress: false
+    env:
+      # api, full or nightly, from hil-matrix; see the header comment.
+      SUITE: ${{ needs.hil-matrix.outputs.suite }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.hil-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      # conftest reads board definitions from ~/Wippersnapper_Boards; replace
+      # it each run so the Pi never tests against a stale copy.
+      - name: Refresh Wippersnapper_Boards
+        run: |
+          rm -rf "$HOME/Wippersnapper_Boards"
+          git clone --depth 1 https://github.com/adafruit/Wippersnapper_Boards.git \
+            "$HOME/Wippersnapper_Boards"
+          git -C "$HOME/Wippersnapper_Boards" log -1 --format='Wippersnapper_Boards @ %h %s'
+      # Component definitions and sensors.json (main), refreshed the same way.
+      - name: Refresh Wippersnapper_Components
+        run: |
+          rm -rf "$HOME/Wippersnapper_Components"
+          git clone --depth 1 --branch main https://github.com/adafruit/Wippersnapper_Components.git \
+            "$HOME/Wippersnapper_Components"
+          git -C "$HOME/Wippersnapper_Components" log -1 --format='Wippersnapper_Components @ %h %s'
+      # sensor.proto's ws.sensor.Type enum (api-v2), which sensors.json's
+      # typeEnum values are checked against.
+      - name: Refresh Wippersnapper_Protobuf
+        run: |
+          rm -rf "$HOME/Wippersnapper_Protobuf"
+          git clone --depth 1 --branch api-v2 https://github.com/adafruit/Wippersnapper_Protobuf.git \
+            "$HOME/Wippersnapper_Protobuf"
+          git -C "$HOME/Wippersnapper_Protobuf" log -1 --format='Wippersnapper_Protobuf @ %h %s'
+      # The tests run ProtoMQ from ~/ProtoMQ (one-time setup: INSTALL.md
+      # step 6). Pin it to adafruit/ProtoMQ's hil-work branch and re-import
+      # the protos just cloned above, so the broker never encodes with stale
+      # ones. .env.json, node_modules and dist are gitignored, so the hard
+      # reset keeps them.
+      - name: Refresh ProtoMQ (hil-work) and import protos
+        run: |
+          PMQ="$HOME/ProtoMQ"
+          if [ ! -d "$PMQ/.git" ]; then
+            echo "::error::$PMQ not found: set up ProtoMQ for the runner user (hil/INSTALL.md step 6)"
+            exit 1
+          fi
+          cd "$PMQ"
+          git fetch --quiet https://github.com/adafruit/ProtoMQ.git hil-work
+          git checkout --quiet -B hil-work FETCH_HEAD
+          git reset --quiet --hard FETCH_HEAD
+          [ -f .env.json ] || echo '{ "protobufSource": "../Wippersnapper_Protobuf/proto" }' > .env.json
+          npm install --no-audit --no-fund --loglevel=error
+          npm run --silent import-protos
+          git log -1 --format='ProtoMQ @ %h %s'
+      # runner.temp persists on a self-hosted runner
+      - name: Clean firmware and log dirs
+        run: |
+          FIRMWARE_DIR="$RUNNER_TEMP/hil-fw/${{ matrix.board }}"
+          LOG_DIR="$RUNNER_TEMP/hil-logs/${{ matrix.board }}"
+          rm -rf "$FIRMWARE_DIR" "$LOG_DIR"
+          mkdir -p "$FIRMWARE_DIR" "$LOG_DIR"
+          echo "FIRMWARE_DIR=$FIRMWARE_DIR" >> "$GITHUB_ENV"
+          echo "LOG_DIR=$LOG_DIR" >> "$GITHUB_ENV"
+      # Per run and board, kept across "Re-run failed jobs" attempts (same
+      # run_id): run_firmware_suite.sh keeps pytest's cache and each suite's
+      # result here, so a re-run runs only the tests that failed. Runs older
+      # than 14 days are removed.
+      - name: Set up re-run state
+        run: |
+          find "$HOME/hil-runs" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+          HIL_RUN_DIR="$HOME/hil-runs/${{ github.run_id }}/${{ matrix.board }}"
+          mkdir -p "$HIL_RUN_DIR"
+          echo "HIL_RUN_DIR=$HIL_RUN_DIR" >> "$GITHUB_ENV"
+          echo "HIL_RUN_ATTEMPT=${{ github.run_attempt }}" >> "$GITHUB_ENV"
+          echo "attempt ${{ github.run_attempt }}, state in $HIL_RUN_DIR:"
+          ls -l "$HIL_RUN_DIR"
+      # run_firmware_suite.sh passes FIRMWARE_DIR to pytest as --firmware-dir.
+      - name: Download HIL firmware
+        uses: actions/download-artifact@v7
+        with:
+          name: hil-firmware-${{ matrix.board }}
+          path: ${{ env.FIRMWARE_DIR }}
+      - name: Show flashed firmware
+        run: |
+          ls -l "$FIRMWARE_DIR"
+          echo "Firmware: \`$(basename "$FIRMWARE_DIR"/*.combined.bin)\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up HIL venv
+        id: venv
+        working-directory: hil
+        run: |
+          python3 -m venv --system-site-packages venv
+          venv/bin/pip install -q -r requirements.txt
+      # The board's hil-boards.json entry lists which tests are in each
+      # suite (smoke_tests, api_tests, system_tests); add tests there, not here.
+      # smoke gates the rest: api and system only run if it passed.
+      - name: "HIL tests: smoke"
+        id: smoke
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh smoke
+      - name: "HIL tests: api"
+        if: ${{ (env.SUITE == 'api' || env.SUITE == 'full') && !cancelled() && steps.smoke.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh api
+      - name: "HIL tests: system"
+        if: ${{ env.SUITE == 'full' && !cancelled() && steps.smoke.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh system
+      - name: "HIL tests: nightly"
+        if: ${{ env.SUITE == 'nightly' && !cancelled() && steps.smoke.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh nightly
+      - name: Upload HIL logs
+        id: upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hil-logs-${{ matrix.board }}
+          path: ${{ env.LOG_DIR }}
+          if-no-files-found: ignore
+      - name: Summarize HIL results
+        if: always()
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          JOB_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/job/${{ job.check_run_id }}
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: >-
+          python3 .github/scripts/hil_junit_summary.py "$LOG_DIR" "${{ matrix.board }}"
+          >> "$GITHUB_STEP_SUMMARY"

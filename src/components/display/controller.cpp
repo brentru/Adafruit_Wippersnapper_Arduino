@@ -19,9 +19,16 @@ DisplayController::DisplayController() {
   _last_bar_update = 0;
 }
 
-DisplayController::~DisplayController() {
+DisplayController::~DisplayController() { RemoveAll(); }
+
+/*!
+    @brief  Removes every display, as a checkin that applies its
+            response in full re-adds them.
+*/
+void DisplayController::RemoveAll() {
   for (int i = 0; i < _num_displays; i++) {
     delete _displays[i];
+    _displays[i] = nullptr;
   }
   _num_displays = 0;
 }
@@ -40,11 +47,33 @@ bool DisplayController::Router(pb_istream_t *stream) {
     return false;
   }
 
+  // A component change the saved checkin response may not have, see
+  // CheckinModel::NoteStandaloneChange()
+  if (b2d.which_payload == ws_display_B2D_add_tag ||
+      b2d.which_payload == ws_display_B2D_remove_tag ||
+      b2d.which_payload == ws_display_B2D_modify_tag)
+    CheckinModel::NoteStandaloneChange(ws_signal_BrokerToDevice_display_tag);
+
   switch (b2d.which_payload) {
   case ws_display_B2D_add_tag:
     return Handle_Display_Add(&b2d.payload.add);
   case ws_display_B2D_remove_tag:
     return Handle_Display_Remove(&b2d.payload.remove);
+  case ws_display_B2D_modify_tag: {
+    // Modify = Remove the old component, then Add the new one. Bail before
+    // removing anything if there is no Add to replace it with.
+    auto &m = b2d.payload.modify;
+    if (!m.has_add) {
+      Ws->error_handler->publishComponentError(
+          m.has_remove ? m.remove.name : "",
+          "Modify requires an Add, nothing was removed");
+      return false;
+    }
+    if (m.has_remove) {
+      (void)Handle_Display_Remove(&m.remove);
+    }
+    return Handle_Display_Add(&m.add);
+  }
   case ws_display_B2D_write_tag:
     return Handle_Display_Write(&b2d.payload.write);
   default:

@@ -33,6 +33,17 @@
 
 #include "wippersnapper.h"
 
+// Build metadata from generate_ws_version.py (CI / PlatformIO); kept out of
+// wippersnapper.h so a new commit only rebuilds the files that print it
+#if defined(__has_include)
+#if __has_include("ws_version.h")
+#include "ws_version.h"
+#endif
+#endif
+#ifndef WS_BUILD
+#define WS_BUILD "" ///< No generated build metadata (e.g. Arduino IDE builds)
+#endif
+
 wippersnapper *Ws;
 
 /*!
@@ -40,7 +51,7 @@ wippersnapper *Ws;
 */
 wippersnapper::wippersnapper()
     : _mqttV2(nullptr), sensor_model(nullptr), error_handler(nullptr),
-      digital_io_controller(nullptr), analog_controller(nullptr),
+      digital_controller(nullptr), analog_controller(nullptr),
       _display_controller(nullptr), _ds18x20_controller(nullptr),
       _expander_controller(nullptr), _gps_controller(nullptr),
       _i2c_controller(nullptr), _uart_controller(nullptr),
@@ -67,7 +78,7 @@ void wippersnapper::_init() {
   sensor_model = new SensorModel();
 
   // Initialize controller classes
-  digital_io_controller = new DigitalIOController();
+  digital_controller = new DigitalController();
   analog_controller = new AnalogController();
   _display_controller = new DisplayController();
   _ds18x20_controller = new DS18X20Controller();
@@ -79,6 +90,7 @@ void wippersnapper::_init() {
   _pwm_controller = new PWMController();
   _servo_controller = new ServoController();
   _telemetry_controller = new TelemetryController();
+  _components_controller = new ComponentsController();
 #if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
   _sleep_controller = new SleepController();
 #endif
@@ -92,7 +104,7 @@ wippersnapper::~wippersnapper() {
   delete this->_wdt;
   delete this->sensor_model;
   delete this->error_handler;
-  delete this->digital_io_controller;
+  delete this->digital_controller;
   delete this->_display_controller;
   delete this->analog_controller;
   delete this->_ds18x20_controller;
@@ -104,6 +116,7 @@ wippersnapper::~wippersnapper() {
   delete this->_pwm_controller;
   delete this->_servo_controller;
   delete this->_telemetry_controller;
+  delete this->_components_controller;
 #if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
   delete this->_sleep_controller;
 #endif
@@ -113,8 +126,9 @@ wippersnapper::~wippersnapper() {
     @brief    Disconnects from Adafruit IO+ wippersnapper.
     @param    wifi_off  If true, turns off WiFi radio. If false, keeps WiFi
                         driver initialized for quick reconnection.
+    @return   True if disconnected from the network, False otherwise.
 */
-void wippersnapper::disconnect(bool wifi_off) { _disconnect(wifi_off); }
+bool wippersnapper::disconnect(bool wifi_off) { return _disconnect(wifi_off); }
 
 // Concrete class definition for abstract classes
 
@@ -131,11 +145,13 @@ void wippersnapper::_connect() {
     @param    wifi_off
               If true, turns off WiFi radio. If false, keeps WiFi
               driver initialized for quick reconnection.
+    @return   True if disconnected from the network, False otherwise.
 */
-void wippersnapper::_disconnect(bool wifi_off) {
+bool wippersnapper::_disconnect(bool wifi_off) {
   (void)wifi_off; // Avoid unused parameter warning for some network interfaces
   WS_DEBUG_PRINTLN("wippersnapper::_disconnect()");
   WS_DEBUG_PRINTLN("ERROR: Please define a network interface!");
+  return false;
 }
 
 /*!
@@ -218,12 +234,12 @@ void wippersnapper::set_ssid_pass() {
 
 /*!
 @brief   Performs a scan of local WiFi networks.
-@returns True if `_network_ssid` is found, False otherwise.
+@returns ws_ssid_scan_t result of the SSID scan.
 */
-bool wippersnapper::check_valid_ssid() {
+ws_ssid_scan_t wippersnapper::check_valid_ssid() {
   WS_DEBUG_PRINTLN("wippersnapper::check_valid_ssid");
   WS_DEBUG_PRINTLN("ERROR: Please define a network interface!");
-  return false;
+  return WS_SSID_SCAN_NO_IFACE;
 }
 
 /*!
@@ -241,6 +257,15 @@ void wippersnapper::set_user_key() {
               configuration and Adafruit IO credentials.
 */
 void wippersnapper::provision() {
+  // Tagged build line, early so a board that halts while provisioning still
+  // reports it (may be missed on native USB; connect() prints it again)
+  WS_DEBUG_PRINTLN("[ws:boot] build=" WS_VERSION WS_BUILD);
+#ifdef WS_PB_BUNDLE_VERSION
+  WS_DEBUG_PRINTLN("[ws:boot] protobuf bundle=" WS_PB_BUNDLE_VERSION);
+#else
+  WS_DEBUG_PRINTLN("[ws:boot] ERROR: protobuf bundle version missing "
+                   "(src/protos/VERSION not found at build time)");
+#endif
   // Publish the global Ws pointer and create the controllers
   _init();
 
@@ -293,34 +318,112 @@ void wippersnapper::provision() {
 }
 
 /*!
-    @brief    Handles a Checkin Response message and initializes the
-              device's GPIO classes.
+    @brief    Applies a Checkin Response message and initializes the
+              device's GPIO classes. Call outside the MQTT callback.
     @param    stream
-              Incoming data stream from buffer.
+              Buffer stream over the stored checkin response.
     @returns  True if Checkin Response decoded and parsed successfully,
               False otherwise.
 */
-bool handleCheckinResponse(pb_istream_t *stream) {
-  // Decode the Checkin Response message
+bool applyCheckinResponse(pb_istream_t *stream) {
+  // Hash the raw response before decoding, the second decode pass applies
+  // component adds. On a light sleep wake an unchanged response is already
+  // applied, unless a standalone message has changed what is applied since,
+  // any other checkin applies it in full.
+  uint64_t standalone_changes = CheckinModel::TakeStandaloneChanges();
+  bool changed = Ws->CheckInModel->ResponseChanged(stream);
+  if (Ws->CheckInModel->IsWakeCheckin() && !changed &&
+      standalone_changes == 0) {
+    WS_DEBUG_PRINTLN("[checkin] Response unchanged since last checkin");
+    return Ws->CheckInModel->SkipResponse(stream);
+  }
+  if (changed) {
+    WS_DEBUG_PRINTLN("[checkin] Response is new or changed");
+  } else {
+    WS_DEBUG_PRINTLN("[checkin] Response unchanged, applying in full");
+  }
+
+  if (Ws->CheckInModel->IsWakeCheckin()) {
+    // Rebuild the component types a standalone message changed, their
+    // applied state is unknown
+    Ws->CheckInModel->RebuildChangedTypes(standalone_changes);
+    // Remove components applied from an earlier response but not in this
+    // one, before adding new ones that may reuse their pins
+    Ws->CheckInModel->RemoveStaleComponents(stream);
+  } else {
+    // Not a light sleep wake: apply every component as before, recording
+    // them afresh so a later wake can reconcile against this response
+    Ws->CheckInModel->ForgetComponents();
+  }
+
+  // Save a copy of the stream, the component adds are decoded in a second
+  // pass after the controllers are configured
+  pb_istream_t adds_stream = *stream;
+
+  // Decode the Checkin Response message, without executing component adds
   WS_DEBUG_PRINTLN("[app] Decoding Checkin Response message");
   if (!Ws->CheckInModel->ProcessResponse(stream)) {
-    WS_DEBUG_PRINTLN("ERROR: Unable to decode Checkin Response message");
-    return false;
+    Ws->haltErrorV2("Checkin response was malformed, rebooting soon...");
   }
-  Ws->NetworkFSM();
 
-  // Configure sleep settings if enabled
-  WS_DEBUG_PRINTLN("[app] Configuring sleep...");
-  Ws->CheckInModel->configureSleep();
+  // Validate the broker's response code, halt and reboot if invalid
+  if (!Ws->CheckInModel->ValidateResponse()) {
+    Ws->haltErrorV2("Invalid checkin response, rebooting soon...");
+  }
 
   // Configure controller settings using Response
-  WS_DEBUG_PRINTLN("[app] Configuring controllers...");
+  WS_DEBUG_PRINTLN("[checkin] Configuring controllers");
+  WS_DEBUG_PRINT("[checkin] Total GPIO pins: ");
+  WS_DEBUG_PRINTLNVAR(Ws->CheckInModel->GetTotalGPIOPins());
+  WS_DEBUG_PRINT("[checkin] Total analog pins: ");
+  WS_DEBUG_PRINTLNVAR(Ws->CheckInModel->GetTotalAnalogPins());
+  WS_DEBUG_PRINT("[checkin] Reference voltage: ");
+  WS_DEBUG_PRINTLNVAR(Ws->CheckInModel->GetReferenceVoltage());
   Ws->CheckInModel->ConfigureControllers();
+  WS_DEBUG_PRINTLN("[checkin] Controllers configured");
+
+  // Execute the component adds now that the controllers are configured. A
+  // failed add is reported by its handler and skipped.
+  WS_DEBUG_PRINTLN("[checkin] Adding components");
+  if (!Ws->CheckInModel->ProcessComponentAdds(&adds_stream)) {
+    WS_DEBUG_PRINTLN("[checkin] ERROR: Unable to decode component adds, "
+                     "continuing");
+  }
+  if (Ws->_components_controller->getFailedAdds() > 0) {
+    WS_DEBUG_PRINT("[checkin] ");
+    WS_DEBUG_PRINTVAR(Ws->_components_controller->getFailedAdds());
+    WS_DEBUG_PRINT(" of ");
+    WS_DEBUG_PRINTVAR(Ws->_components_controller->getTotalAdds());
+    WS_DEBUG_PRINTLN(" component adds failed, continuing");
+  }
+
+  // Configure sleep settings if enabled, after the component adds: an ext0
+  // wake pin takes its pull from its Digital/Analog component, which only
+  // exists once the adds have run
+  Ws->CheckInModel->configureSleep();
   Ws->NetworkFSM();
 
-  // Publish the complete response message to indicate the checkin
-  // routine is done and the device is ready for use
-  return Ws->CheckInModel->Complete();
+  return true;
+}
+
+/*!
+    @brief    Handles a Checkin Response message from inside the MQTT
+              callback. Only stores it: the checkin caller applies it with
+              applyCheckinResponse() once the callback has returned, as
+              applying it publishes (component and device errors, Complete)
+              and publishing here can consume another packet's reply, e.g.
+              an in-flight PINGRESP (#1066).
+    @param    stream
+              Incoming data stream from buffer.
+    @returns  True if the response was stored, False otherwise.
+*/
+bool handleCheckinResponse(pb_istream_t *stream) {
+  // A response outside of a checkin has no model to store into
+  if (Ws->CheckInModel == nullptr) {
+    WS_DEBUG_PRINTLN("[app] WARNING: Unexpected Checkin Response, ignoring");
+    return false;
+  }
+  return Ws->CheckInModel->StoreResponse(stream);
 }
 
 // Decoders //
@@ -351,9 +454,11 @@ bool routeBrokerToDevice(pb_istream_t *stream, const pb_field_t *field,
     return Ws->error_handler->Router(stream);
   case ws_signal_BrokerToDevice_checkin_tag:
     return handleCheckinResponse(stream);
-  case ws_signal_BrokerToDevice_digitalio_tag:
-    return Ws->digital_io_controller->Router(stream);
-  case ws_signal_BrokerToDevice_analogin_tag:
+  case ws_signal_BrokerToDevice_components_tag:
+    return Ws->_components_controller->router(stream);
+  case ws_signal_BrokerToDevice_digital_tag:
+    return Ws->digital_controller->Router(stream);
+  case ws_signal_BrokerToDevice_analog_tag:
     return Ws->analog_controller->Router(stream);
   case ws_signal_BrokerToDevice_pixels_tag:
     return Ws->_pixels_controller->Router(stream);
@@ -395,6 +500,36 @@ bool routeBrokerToDevice(pb_istream_t *stream, const pb_field_t *field,
 */
 void cbBrokerToDevice(char *data, uint16_t len) {
   WS_DEBUG_PRINTLN("=> New B2D message!");
+  // Usable B2D payload capacity: the subscription buffer is allocated with
+  // WS_MQTT_BUFFER_SZ bytes (checked in generateWSTopics()), one byte of which
+  // is reserved for the NUL terminator.
+  const uint32_t cap = (uint32_t)WS_MQTT_BUFFER_SZ - 1;
+  WS_DEBUG_PRINT("[mqtt] B2D rx len=");
+  WS_DEBUG_PRINTVAR((uint32_t)len);
+  WS_DEBUG_PRINT(" cap=");
+  WS_DEBUG_PRINTLNVAR(cap);
+  if ((uint32_t)len >= cap) {
+    WS_DEBUG_PRINT(
+        "[mqtt] RX ERROR: B2D payload overfilled buffer, truncated (len=");
+    WS_DEBUG_PRINTVAR((uint32_t)len);
+    WS_DEBUG_PRINT(" cap=");
+    WS_DEBUG_PRINTVAR(cap);
+    WS_DEBUG_PRINTLN(")");
+    return;
+  }
+#if defined(WS_DEBUG) && (WS_DEBUG_PROTO == 1)
+  // Hex dump of the raw incoming payload
+  WS_PRINTER.print("[proto] B2D payload, len=");
+  WS_PRINTER.println(len);
+  for (uint16_t i = 0; i < len; i++) {
+    uint8_t b = (uint8_t)data[i];
+    if (b < 0x10) {
+      WS_PRINTER.print('0');
+    }
+    WS_PRINTER.print(b, HEX);
+  }
+  WS_PRINTER.println();
+#endif
   ws_signal_BrokerToDevice msg_signal = ws_signal_BrokerToDevice_init_default;
 
   // Configure the payload callback
@@ -403,9 +538,13 @@ void cbBrokerToDevice(char *data, uint16_t len) {
   // Decode message
   pb_istream_t istream = pb_istream_from_buffer((uint8_t *)data, len);
   if (!pb_decode(&istream, ws_signal_BrokerToDevice_fields, &msg_signal)) {
-    WS_DEBUG_PRINTLN("ERROR: Unable to decode BrokerToDevice message!");
+    WS_DEBUG_PRINT("[mqtt] RX ERROR: B2D decode failed (len=");
+    WS_DEBUG_PRINTVAR((uint32_t)len);
+    WS_DEBUG_PRINT("): ");
+    WS_DEBUG_PRINTLNVAR(PB_GET_ERROR(&istream));
     return;
   }
+  WS_DEBUG_PRINTLN("[mqtt] B2D decode ok");
 }
 
 /*!
@@ -466,6 +605,8 @@ bool wippersnapper::generateDeviceUID() {
 
   // Create the device identifier
   snprintf(_device_uidV2, lenDeviceUID, "%s%s", Ws->_boardIdV2, Ws->sUIDV2);
+  WS_DEBUG_PRINT("Device UID: io-wipper-");
+  WS_DEBUG_PRINTLN(_device_uidV2);
 
   return true;
 }
@@ -523,9 +664,40 @@ bool wippersnapper::generateWSTopics() {
   // Build the broker-to-device topic
   snprintf(Ws->_topicB2d, lenSignalTopic, "%s/ws-b2d/%s",
            Ws->_configV2.aio_user, _device_uidV2);
-  // Subscribe to broker-to-device topic
-  _subscribeB2d = new Adafruit_MQTT_Subscribe(Ws->_mqttV2, Ws->_topicB2d, 1);
-  Ws->_mqttV2->subscribe(_subscribeB2d);
+  // Subscribe to broker-to-device topic. The subscription's payload buffer
+  // must be at least as large as the MQTT packet buffer so a B2D payload that
+  // fits in the packet buffer is never truncated.
+  _subscribeB2d = new Adafruit_MQTT_Subscribe(Ws->_mqttV2, Ws->_topicB2d, 1,
+                                              WS_MQTT_BUFFER_SZ);
+  if (_subscribeB2d == NULL) {
+    WS_DEBUG_PRINTLN("[mqtt] ERROR: B2D subscription not created");
+    free(Ws->_topicB2d);
+    Ws->_topicB2d = NULL;
+    return false;
+  }
+  WS_DEBUG_PRINT("[mqtt] b2d sub buf: lastread_max=");
+  WS_DEBUG_PRINTVAR((uint32_t)_subscribeB2d->lastread_max);
+  WS_DEBUG_PRINT(" mqtt_buf=");
+  WS_DEBUG_PRINTLNVAR((uint32_t)Ws->_mqttV2->bufferSize());
+  bool subOk = true;
+  if (_subscribeB2d->lastread_max == 0) {
+    WS_DEBUG_PRINTLN("[mqtt] ERROR: B2D subscription buffer alloc failed");
+    subOk = false;
+  } else if (_subscribeB2d->lastread_max < Ws->_mqttV2->bufferSize()) {
+    WS_DEBUG_PRINTLN(
+        "[mqtt] ERROR: B2D subscription buffer smaller than MQTT buffer");
+    subOk = false;
+  } else if (!Ws->_mqttV2->subscribe(_subscribeB2d)) {
+    WS_DEBUG_PRINTLN("[mqtt] ERROR: subscribe to B2D topic failed");
+    subOk = false;
+  }
+  if (!subOk) {
+    free(Ws->_topicB2d);
+    Ws->_topicB2d = NULL;
+    delete _subscribeB2d;
+    _subscribeB2d = NULL;
+    return false;
+  }
   _subscribeB2d->setCallback(cbBrokerToDevice);
 
   // Create global device to broker topic
@@ -558,12 +730,15 @@ bool wippersnapper::generateWSTopics() {
               The error message to write to the serial and filesystem.
 */
 void wippersnapper::errorWriteHangV2(const char *error) {
-  // Print error
-  WS_DEBUG_PRINTLNVAR(error);
 #ifdef USE_TINYUSB
+  // Print error and write it to the boot file
   _fileSystemV2->writeToBootOut(error);
+  _fileSystemV2->writeToBootOut("\n");
   TinyUSBDevice.attach();
   delay(500);
+#else
+  // Print error
+  WS_DEBUG_PRINTLNVAR(error);
 #endif
   // Signal and hang forever
   while (1) {
@@ -621,14 +796,61 @@ void wippersnapper::NetworkFSM(bool initial_connect) {
       // Perform a WiFi scan and check if SSID within
       // secrets.json is within the scanned SSIDs
       WS_DEBUG_PRINT("Performing a WiFi scan for SSID...");
-      if (!check_valid_ssid()) {
+      switch (check_valid_ssid()) {
+      case WS_SSID_SCAN_SSID_FOUND:
+        break;
+      case WS_SSID_SCAN_NO_NETWORKS:
 #if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
         if (handle_sleep_mode_error) {
+          // Returns only after a light sleep wake, retry the connection
           _sleep_controller->HandleNetFSMFailure();
+          _wdt->feed();
+          fsmNetwork = FSM_NET_CHECK_MQTT;
+          continue;
+        }
+#endif
+        haltErrorV2("ERROR: No WiFi networks found, rebooting soon...",
+                    WS_LED_STATUS_WIFI_CONNECTING);
+        break;
+      case WS_SSID_SCAN_SSID_NOT_FOUND:
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
+        if (handle_sleep_mode_error) {
+          // Returns only after a light sleep wake, retry the connection
+          _sleep_controller->HandleNetFSMFailure();
+          _wdt->feed();
+          fsmNetwork = FSM_NET_CHECK_MQTT;
+          continue;
         }
 #endif
         haltErrorV2("ERROR: Unable to find WiFi network, rebooting soon...",
                     WS_LED_STATUS_WIFI_CONNECTING);
+        break;
+      case WS_SSID_SCAN_NO_IFACE:
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
+        if (handle_sleep_mode_error) {
+          // Returns only after a light sleep wake, retry the connection
+          _sleep_controller->HandleNetFSMFailure();
+          _wdt->feed();
+          fsmNetwork = FSM_NET_CHECK_MQTT;
+          continue;
+        }
+#endif
+        haltErrorV2("ERROR: No network interface defined, rebooting soon...",
+                    WS_LED_STATUS_WIFI_CONNECTING);
+        break;
+      default:
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
+        if (handle_sleep_mode_error) {
+          // Returns only after a light sleep wake, retry the connection
+          _sleep_controller->HandleNetFSMFailure();
+          _wdt->feed();
+          fsmNetwork = FSM_NET_CHECK_MQTT;
+          continue;
+        }
+#endif
+        haltErrorV2("ERROR: Unknown WiFi scan result, rebooting soon...",
+                    WS_LED_STATUS_WIFI_CONNECTING);
+        break;
       }
       // Attempt to connect to wireless network
       maxAttempts = 5;
@@ -654,7 +876,11 @@ void wippersnapper::NetworkFSM(bool initial_connect) {
         WS_DEBUG_PRINTLN("ERROR: Unable to connect to WiFi!");
 #if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
         if (handle_sleep_mode_error) {
+          // Returns only after a light sleep wake, retry the connection
           _sleep_controller->HandleNetFSMFailure();
+          _wdt->feed();
+          fsmNetwork = FSM_NET_CHECK_MQTT;
+          continue;
         }
 #endif
         haltErrorV2("ERROR: Unable to connect to WiFi, rebooting soon...",
@@ -695,7 +921,11 @@ void wippersnapper::NetworkFSM(bool initial_connect) {
       if (fsmNetwork != FSM_NET_CHECK_MQTT) {
 #if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
         if (handle_sleep_mode_error) {
+          // Returns only after a light sleep wake, retry the connection
           _sleep_controller->HandleNetFSMFailure();
+          _wdt->feed();
+          fsmNetwork = FSM_NET_CHECK_MQTT;
+          continue;
         }
 #endif
         haltErrorV2(
@@ -731,6 +961,14 @@ void wippersnapper::haltErrorV2(const char *error,
   }
   WS_DEBUG_PRINTLNVAR(error);
   statusLEDSolid(ledStatusColor);
+#ifdef USE_TINYUSB
+  if (reboot) {
+    // Disconnect from the host before the WDT resets the device, so the host
+    // sees a clean unplug rather than a device that stops responding
+    WS_PRINTER.flush();
+    TinyUSBDevice.detach();
+  }
+#endif
   for (;;) {
     if (!reboot) {
       Ws->_wdt->feed(); // Feed the WDT indefinitely to hold the WIPPER drive
@@ -749,6 +987,17 @@ void wippersnapper::haltErrorV2(const char *error,
 }
 
 /*!
+    @brief    Prints " tag=<tag>" and a newline, terminating a
+              "[mqtt] ... D2B ..." log line.
+    @param    tag
+              The DeviceToBroker payload tag (which_payload).
+*/
+static void printD2bTag(pb_size_t tag) {
+  WS_DEBUG_PRINT(" tag=");
+  WS_DEBUG_PRINTLNVAR((uint32_t)tag);
+}
+
+/*!
     @brief    Wraps and publishes a DeviceToBroker signal message
                 to Adafruit IO.
     @param    which_payload
@@ -761,11 +1010,20 @@ void wippersnapper::haltErrorV2(const char *error,
 bool wippersnapper::PublishD2b(pb_size_t which_payload, void *payload) {
   WS_DEBUG_PRINTLN("=> Publishing DeviceToBroker signal message...");
 
+  // The MQTT client and D2B topic must exist before anything is published
+  if (Ws->_mqttV2 == NULL || Ws->_topicD2b == NULL) {
+    WS_DEBUG_PRINT("[mqtt] TX ERROR: D2B not ready (client/topic null)");
+    printD2bTag(which_payload);
+    return false;
+  }
+
   // Alloc memory on heap for the DeviceToBroker message
   ws_signal_DeviceToBroker *msg =
       (ws_signal_DeviceToBroker *)malloc(sizeof(ws_signal_DeviceToBroker));
   if (msg == NULL) {
-    WS_DEBUG_PRINTLN("ERROR: Failed to allocate memory for D2B message!");
+    WS_DEBUG_PRINT("[mqtt] TX ERROR: D2B msg alloc failed size=");
+    WS_DEBUG_PRINTVAR((uint32_t)sizeof(ws_signal_DeviceToBroker));
+    printD2bTag(which_payload);
     return false;
   }
 
@@ -787,13 +1045,13 @@ bool wippersnapper::PublishD2b(pb_size_t which_payload, void *payload) {
     msg->which_payload = ws_signal_DeviceToBroker_checkin_tag;
     msg->payload.checkin = *(ws_checkin_D2B *)payload;
     break;
-  case ws_signal_DeviceToBroker_digitalio_tag:
-    msg->which_payload = ws_signal_DeviceToBroker_digitalio_tag;
-    msg->payload.digitalio = *(ws_digitalio_D2B *)payload;
+  case ws_signal_DeviceToBroker_digital_tag:
+    msg->which_payload = ws_signal_DeviceToBroker_digital_tag;
+    msg->payload.digital = *(ws_digital_D2B *)payload;
     break;
-  case ws_signal_DeviceToBroker_analogin_tag:
-    msg->which_payload = ws_signal_DeviceToBroker_analogin_tag;
-    msg->payload.analogin = *(ws_analogin_D2B *)payload;
+  case ws_signal_DeviceToBroker_analog_tag:
+    msg->which_payload = ws_signal_DeviceToBroker_analog_tag;
+    msg->payload.analog = *(ws_analog_D2B *)payload;
     break;
   case ws_signal_DeviceToBroker_ds18x20_tag:
     msg->which_payload = ws_signal_DeviceToBroker_ds18x20_tag;
@@ -815,8 +1073,13 @@ bool wippersnapper::PublishD2b(pb_size_t which_payload, void *payload) {
     msg->which_payload = ws_signal_DeviceToBroker_telemetry_tag;
     msg->payload.telemetry = *(ws_telemetry_D2B *)payload;
     break;
+  case ws_signal_DeviceToBroker_sleep_tag:
+    msg->which_payload = ws_signal_DeviceToBroker_sleep_tag;
+    msg->payload.sleep = *(ws_sleep_D2B *)payload;
+    break;
   default:
-    WS_DEBUG_PRINTLN("ERROR: Invalid signal payload type, bailing out!");
+    WS_DEBUG_PRINT("[mqtt] TX ERROR: D2B invalid payload tag");
+    printD2bTag(which_payload);
     free(msg);
     return false;
   }
@@ -825,31 +1088,73 @@ bool wippersnapper::PublishD2b(pb_size_t which_payload, void *payload) {
   size_t szMessageBuf;
   if (!pb_get_encoded_size(&szMessageBuf, ws_signal_DeviceToBroker_fields,
                            msg)) {
-    WS_DEBUG_PRINTLN(
-        "ERROR: Unable to get encoded size of signal message, bailing out!");
+    WS_DEBUG_PRINT("[mqtt] TX ERROR: D2B encoded size failed");
+    printD2bTag(which_payload);
+    free(msg);
+    return false;
+  }
+
+  // Refuse messages that will not fit in the MQTT packet buffer, rather than
+  // letting Adafruit_MQTT::publishPacket() send them truncated. This runs
+  // before the msgBuf VLA so an oversized message never takes stack space.
+  // Overhead: fixed header (1) + remaining-length varint (max 4) + topic
+  // length (2) + topic + QoS 1 packet id (2)
+  size_t mqttBufSz = Ws->_mqttV2->bufferSize();
+  size_t d2bOverhead = 1 + 4 + 2 + strlen(Ws->_topicD2b) + 2;
+  if (mqttBufSz <= d2bOverhead || szMessageBuf > mqttBufSz - d2bOverhead) {
+    WS_DEBUG_PRINT("[mqtt] TX ERROR: D2B too large payload=");
+    WS_DEBUG_PRINTVAR((uint32_t)szMessageBuf);
+    WS_DEBUG_PRINT(" max=");
+    if (mqttBufSz > d2bOverhead) {
+      WS_DEBUG_PRINTVAR((uint32_t)(mqttBufSz - d2bOverhead));
+    } else {
+      WS_DEBUG_PRINTVAR((uint32_t)0);
+    }
+    printD2bTag(which_payload);
     free(msg);
     return false;
   }
 
   // Size the message buffer to fit the encoded d2b message
   uint8_t msgBuf[szMessageBuf];
-  // Encode the signal message into the buffer
+  // Encode the signal message into the buffer. ws_pb_encode() prints the
+  // nanopb error string itself on failure.
   pb_ostream_t stream = pb_ostream_from_buffer(msgBuf, szMessageBuf);
   if (!ws_pb_encode(&stream, ws_signal_DeviceToBroker_fields, msg)) {
-    WS_DEBUG_PRINTLN("ERROR: Unable to encode d2b message, bailing out!");
+    WS_DEBUG_PRINT("[mqtt] TX ERROR: D2B encode failed size=");
+    WS_DEBUG_PRINTVAR((uint32_t)szMessageBuf);
+    printD2bTag(which_payload);
     free(msg);
     return false;
   }
 
+#if defined(WS_DEBUG) && (WS_DEBUG_PROTO == 1)
+  // Hex dump of the raw outgoing payload
+  WS_PRINTER.print("[proto] D2B payload, len=");
+  WS_PRINTER.println((unsigned)szMessageBuf);
+  for (size_t i = 0; i < szMessageBuf; i++) {
+    if (msgBuf[i] < 0x10) {
+      WS_PRINTER.print('0');
+    }
+    WS_PRINTER.print(msgBuf[i], HEX);
+  }
+  WS_PRINTER.println();
+#endif
   // Attempt to publish the signal message to the broker
-  WS_DEBUG_PRINT("Publishing signal message to broker...");
+  WS_DEBUG_PRINTLN("Publishing signal message to broker...");
   if (!Ws->_mqttV2->publish(Ws->_topicD2b, msgBuf, szMessageBuf, 1)) {
-    WS_DEBUG_PRINTLN("ERROR: Failedf to publish d2b message to broker!");
+    WS_DEBUG_PRINT("[mqtt] TX ERROR: D2B publish failed size=");
+    WS_DEBUG_PRINTVAR((uint32_t)szMessageBuf);
+    printD2bTag(which_payload);
     free(msg);
     return false;
   }
 
   WS_DEBUG_PRINTLN("Published!");
+  WS_DEBUG_PRINT("[mqtt] D2B tx ok tag=");
+  WS_DEBUG_PRINTVAR((uint32_t)which_payload);
+  WS_DEBUG_PRINT(" size=");
+  WS_DEBUG_PRINTLNVAR((uint32_t)szMessageBuf);
   // Free the allocated message's memory
   free(msg);
   return true;
@@ -907,16 +1212,27 @@ void wippersnapper::blinkOfflineHeartbeat() {
 }
 
 /*!
-    @brief  Process all incoming packets from the
-            Adafruit IO MQTT broker. Handles network
-            connectivity.
+    @brief  Process incoming packets from the Adafruit IO MQTT broker for
+            WS_MQTT_POLL_TIMEOUT_MS. Stops reading as soon as a
+            components.Add is pending, so ComponentsController::update()
+            applies it before any later message is read.
 */
 void wippersnapper::ProcessPackets() {
   // NetworkFSM(); // NOTE: Removed for now, causes error with virtual
   // _connect() method when caused with Ws object in another file.
   Ws->_wdt->feed();
-  // Process all incoming packets from wippersnapper MQTT Broker
-  Ws->_mqttV2->processPackets(WS_MQTT_POLL_TIMEOUT_MS);
+  // Adafruit_MQTT::processPackets(), with a stop once a components.Add is
+  // pending: messages sent after the Add stay unread until it is applied
+  uint32_t start = millis();
+  uint32_t elapsed = 0;
+  while (!Ws->_components_controller->hasPendingAdds() &&
+         elapsed < WS_MQTT_POLL_TIMEOUT_MS) {
+    Adafruit_MQTT_Subscribe *sub = Ws->_mqttV2->readSubscription(
+        (int16_t)(WS_MQTT_POLL_TIMEOUT_MS - elapsed));
+    if (sub != nullptr)
+      Ws->_mqttV2->processSubscriptionPacket(sub);
+    elapsed = millis() - start;
+  }
 }
 
 /*!
@@ -924,8 +1240,12 @@ void wippersnapper::ProcessPackets() {
 */
 void PrintDeviceInfo() {
   WS_DEBUG_PRINTLN("-------Device Information-------");
-  WS_DEBUG_PRINT("Firmware Version: ");
-  WS_DEBUG_PRINTLNVAR(WS_VERSION);
+  WS_DEBUG_PRINTLN("Firmware Version: " WS_VERSION WS_BUILD);
+#ifdef WS_PB_BUNDLE_VERSION
+  WS_DEBUG_PRINTLN("Protobuf Bundle Version: " WS_PB_BUNDLE_VERSION);
+#else
+  WS_DEBUG_PRINTLN("ERROR: Protobuf Bundle Version missing");
+#endif
   WS_DEBUG_PRINTLN("API: Version 2");
   WS_DEBUG_PRINT("Board ID: ");
   WS_DEBUG_PRINTLNVAR(BOARD_ID);
@@ -975,6 +1295,14 @@ void wippersnapper::connect() {
   delay(5 * ONE_SECOND_IN_MS); // ENABLE FOR TROUBLESHOOTING THIS CLASS ON
                                // HARDWARE ONLY
   WS_DEBUG_PRINTLN("Adafruit.io WipperSnapper");
+  // Tagged build line for HIL / log parsers - keep the format stable
+  WS_DEBUG_PRINTLN("[ws:boot] build=" WS_VERSION WS_BUILD);
+#ifdef WS_PB_BUNDLE_VERSION
+  WS_DEBUG_PRINTLN("[ws:boot] protobuf bundle=" WS_PB_BUNDLE_VERSION);
+#else
+  WS_DEBUG_PRINTLN("[ws:boot] ERROR: protobuf bundle version missing "
+                   "(src/protos/VERSION not found at build time)");
+#endif
   // Dump device info to the serial monitor
   PrintDeviceInfo();
 
@@ -991,6 +1319,8 @@ void wippersnapper::connect() {
   if (!generateDeviceUID()) {
     haltErrorV2("Unable to generate Device UID");
   }
+  WS_DEBUG_PRINT("Device UID: io-wipper-");
+  WS_DEBUG_PRINTLNVAR(_device_uidV2);
 
   // If we are running in offline mode, we skip the network setup
   // and MQTT connection process and jump to the offline device config process
@@ -1012,6 +1342,12 @@ void wippersnapper::connect() {
 #endif
     // Call the TL signal decoder to parse the incoming JSON data
     callDecodeB2D();
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
+    // Arm sleep only now that components are added, an ext0 wakeup pin must
+    // already be configured by the Digital or Analog controller
+    if (!Ws->_sdCardV2->ApplySleepConfig())
+      haltErrorV2("Failed to configure sleep from config.json!");
+#endif
     WS_DEBUG_PRINTLN("[Offline] Hardware configured, skipping network setup "
                      "and running app...");
     // Blink status LED to green to indicate successful configuration
@@ -1039,7 +1375,27 @@ void wippersnapper::connect() {
     haltErrorV2("Unable to generate MQTT client ID");
     return;
   }
+  uint32_t heapBefore = WS_FREE_HEAP();
   setupMQTTClient(mqttClientId);
+  uint32_t heapAfter = WS_FREE_HEAP();
+  if (Ws->_mqttV2 == NULL) {
+    WS_DEBUG_PRINTLN("[mqtt] ERROR: MQTT client not created");
+    haltErrorV2("Unable to create MQTT client");
+    return;
+  }
+  WS_DEBUG_PRINT("[mqtt] buf alloc: requested=");
+  WS_DEBUG_PRINTVAR((uint32_t)WS_MQTT_BUFFER_SZ);
+  WS_DEBUG_PRINT(" got=");
+  WS_DEBUG_PRINTVAR((uint32_t)Ws->_mqttV2->bufferSize());
+  WS_DEBUG_PRINT(" heap_before=");
+  WS_DEBUG_PRINTVAR(heapBefore);
+  WS_DEBUG_PRINT(" heap_after=");
+  WS_DEBUG_PRINTLNVAR(heapAfter);
+  if (Ws->_mqttV2->bufferSize() == 0) {
+    WS_DEBUG_PRINTLNVAR(Ws->_mqttV2->connectErrorString(-3));
+    haltErrorV2("Unable to allocate MQTT buffer");
+    return;
+  }
   WS_DEBUG_PRINTLN("Set up MQTT client successfully!");
 
   WS_DEBUG_PRINTLN("Generating device's MQTT topics...");
@@ -1063,32 +1419,9 @@ void wippersnapper::connect() {
   NetworkFSM();
 #endif
   Ws->_wdt->feed();
+  WS_DEBUG_PRINTLN("Connected to Adafruit IO");
 
-  // TODO: Possibly refactor checkin process into its own function
-  // or component class for clarity
-  // TODO: Remove logging from checkin process,
-  // but only after we test on staging
-  Ws->CheckInModel = new CheckinModel();
-  WS_DEBUG_PRINTLN("Creating checkin request...");
-  // Publish the checkin request
-  if (!Ws->CheckInModel->Checkin(BOARD_ID, WS_VERSION)) {
-    haltErrorV2("ERROR: Unable to create and/or checkin request");
-  }
-  WS_DEBUG_PRINTLN("Published checkin request...");
-  // Poll for checkin response
-  WS_DEBUG_PRINTLN("Waiting for checkin response...");
-  Ws->_wdt->feed();
-  // NOTE: If we do not receive a response within a certain time frame,
-  // the WDT will reset the device and try again
-  while (!Ws->CheckInModel->GotResponse()) {
-    Ws->_mqttV2->processPackets(
-        WS_MQTT_POLL_TIMEOUT_MS); // TODO: Test with lower timeout value
-    pingBrokerV2();               // Keep MQTT connection alive
-  }
-  WS_DEBUG_PRINTLN("Completed checkin process!");
-  // Perform cleanup for checkin process, we don't need it anymore
-  delete Ws->CheckInModel;
-  Ws->CheckInModel = nullptr;
+  checkin();
 
   // Set the status LED to green to indicate successful configuration
   setStatusLEDColor(0x00A300, Ws->status_pixel_brightnessV2);
@@ -1100,20 +1433,107 @@ void wippersnapper::connect() {
 }
 
 /*!
+    @brief    Publishes a CheckinRequest and blocks until the broker's
+              CheckinResponse has been handled.
+    @param    timeout_ms
+              Time to wait for the response, in milliseconds. 0 halts on a
+              publish failure and waits for the WDT to reset the device if no
+              response arrives.
+    @param    wake
+              True if checking in after a light sleep wake, where the
+              response is reconciled against the last one applied.
+    @returns  True if the response was handled, False on a publish failure or
+              timeout.
+*/
+bool wippersnapper::checkin(uint32_t timeout_ms, bool wake) {
+  // TODO: Possibly refactor checkin process into a component class
+  // for clarity
+  // TODO: Remove logging from checkin process,
+  // but only after we test on staging
+  Ws->CheckInModel = new CheckinModel();
+  Ws->CheckInModel->SetWakeCheckin(wake);
+  WS_DEBUG_PRINTLN("Creating checkin request...");
+  // Publish the checkin request
+  bool got_response = false;
+  if (!Ws->CheckInModel->Checkin(BOARD_ID, WS_VERSION)) {
+    if (timeout_ms == 0)
+      haltErrorV2("ERROR: Unable to create and/or checkin request");
+    WS_DEBUG_PRINTLN("ERROR: Unable to create and/or checkin request");
+  } else {
+    WS_DEBUG_PRINTLN("Published checkin request...");
+    // Poll for checkin response
+    WS_DEBUG_PRINTLN("Waiting for checkin response...");
+    Ws->_wdt->feed();
+    // NOTE: Without a timeout, if we do not receive a response within a
+    // certain time frame, the WDT will reset the device and try again
+    unsigned long start = millis();
+    while (!Ws->CheckInModel->GotResponse() &&
+           (timeout_ms == 0 || (millis() - start) < timeout_ms)) {
+      Ws->_mqttV2->processPackets(
+          WS_MQTT_POLL_TIMEOUT_MS); // TODO: Test with lower timeout value
+      pingBrokerV2();               // Keep MQTT connection alive
+    }
+    got_response = Ws->CheckInModel->GotResponse();
+    if (!got_response) {
+      WS_DEBUG_PRINTLN("ERROR: Timed out waiting for checkin response");
+    } else {
+      // Apply the response now the MQTT callback has returned
+      pb_istream_t response = Ws->CheckInModel->GetStoredResponse();
+      applyCheckinResponse(&response);
+      // Publish the complete response message to indicate the checkin routine
+      // is done and the device is ready for use. Done here rather than in the
+      // response callback, which may run inside pingBrokerV2() while it waits
+      // for a PINGRESP: publishing there consumed the PINGRESP while waiting
+      // for the PUBACK ("Dropped a packet"), failing the ping and forcing a
+      // reconnect.
+      // Without Complete, IO and the device are out of sync (the response is
+      // already applied), so retry and then reboot to check in afresh rather
+      // than run or sleep with a mismatched config.
+      bool completed = false;
+      for (int attempt = 0; attempt < 3 && !completed; attempt++) {
+        completed = Ws->CheckInModel->Complete();
+        if (!completed) {
+          WS_DEBUG_PRINTLN("ERROR: Unable to publish checkin complete message");
+          Ws->_wdt->feed();
+        }
+      }
+      if (!completed) {
+        haltErrorV2("ERROR: Unable to publish checkin complete message, "
+                    "rebooting soon...");
+      }
+      Ws->CheckInModel->SaveResponseHash();
+      WS_DEBUG_PRINTLN("Completed checkin process!");
+    }
+  }
+  // Perform cleanup for checkin process, we don't need it anymore
+  delete Ws->CheckInModel;
+  Ws->CheckInModel = nullptr;
+  return got_response;
+}
+
+/*!
     @brief    Determines which loop() to call depending on the power mode.
 */
 void wippersnapper::run() {
 #if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
-  if (!Ws->_sleep_controller->isSleepEnabled()) {
-    while (true) {
+  while (true) {
+    // Sleep mode may be enabled during runtime
+    while (!Ws->_sleep_controller->isSleepEnabled()) {
       loop();
     }
-  } else {
-    // Feed TWDT and enter loopSleep()
+    // Sleep is enabled: feed the TWDT and hand control to loopSleep()
+    WS_DEBUG_PRINTLN("[app] Sleep enabled, entering loopSleep()");
     Ws->_wdt->feed();
-    while (true) {
+    // Start a fresh cycle, a previous one may have been cut short by a
+    // SleepConfig disabling sleep, leaving a stale timer and controller flags
+    ResetAllControllerFlags();
+    _loop_start_time = 0;
+    _loop_timer_started = false;
+    // A checkin after a light sleep wake may disable sleep again
+    while (Ws->_sleep_controller->isSleepEnabled()) {
       loopSleep();
     }
+    WS_DEBUG_PRINTLN("[app] Sleep disabled, entering loop()");
   }
 #else
   while (true) {
@@ -1128,14 +1548,18 @@ void wippersnapper::loop() {
     // Handle networking functions
     NetworkFSM();
     pingBrokerV2();
-    // Process all incoming packets from wippersnapper MQTT Broker
-    Ws->_mqttV2->processPackets(WS_MQTT_POLL_TIMEOUT_MS);
+    // Process incoming packets from wippersnapper MQTT Broker, stopping at a
+    // components.Add so update() applies it before later messages
+    ProcessPackets();
   } else {
     blinkOfflineHeartbeat();
   }
 
+  // Apply runtime component adds received outside the MQTT callback
+  Ws->_components_controller->update();
+
   // Process all digital events
-  Ws->digital_io_controller->update();
+  Ws->digital_controller->update();
 
   // Process all analog input events
   Ws->analog_controller->update();
@@ -1165,30 +1589,35 @@ void wippersnapper::loop() {
    a global timer for run duration and entrypoints for sleep management.
 */
 void wippersnapper::loopSleep() {
-  // NOTE: It is assumed that loopSleep() will eventually lead to sleep entry,
-  // whether by global timestamp expiry or component-driven sleep readiness.
+  // NOTE: loopSleep() will eventually lead to sleep entry, either by
+  // component-driven sleep readiness or by global timestamp expiration.
 
   // Track when the loop started for run duration timeout
-  static unsigned long loop_start_time = 0;
-  static bool loop_timer_started = false;
-  if (!loop_timer_started) {
-    loop_start_time = millis();
-    loop_timer_started = true;
+  if (!_loop_timer_started) {
+    _loop_start_time = millis();
+    _loop_timer_started = true;
   }
+
+  Ws->_wdt->feed();
 
   if (!Ws->_sdCardV2->isModeOffline()) {
     // Handle networking functions
     NetworkFSM();
     pingBrokerV2();
-    // Process all incoming packets from wippersnapper MQTT Broker
-    Ws->_mqttV2->processPackets(WS_MQTT_POLL_TIMEOUT_MS);
+    // Process incoming packets from wippersnapper MQTT Broker, stopping at a
+    // components.Add so update() applies it before later messages
+    ProcessPackets();
   }
+
+  // Apply runtime component adds received outside the MQTT callback. No
+  // periodic data, so not tracked for completion
+  Ws->_components_controller->update();
 
   // Track completion of all controllers
   bool all_controllers_complete = true;
 
-  if (!Ws->digital_io_controller->UpdateComplete()) {
-    Ws->digital_io_controller->update(true);
+  if (!Ws->digital_controller->UpdateComplete()) {
+    Ws->digital_controller->update(true);
     all_controllers_complete = false;
   }
 
@@ -1222,56 +1651,90 @@ void wippersnapper::loopSleep() {
     all_controllers_complete = false;
   }
 
-  // Check if all controllers have completed their updates
+  // Has this wake cycle's loopSleep() duration expired? If it has, it's a
+  // hard-deadline and the MCU sleeps regardless of controller status
+  bool has_deadline_expired = false;
+  if (Ws->_sleep_controller->getRunDurationMs() > 0 &&
+      (millis() - _loop_start_time) >=
+          Ws->_sleep_controller->getRunDurationMs()) {
+    has_deadline_expired = true;
+  }
+
+  // Controllers haven't completed and the deadline hasn't expired, so hold off
+  // sleep and exec. loopSleep() again
+  if (!all_controllers_complete && !has_deadline_expired) {
+    return;
+  }
+
+  // Let's begin the sleep process. All controllers are complete or the deadline
+  // has expired, so we can enter sleep mode.
+  if (!Ws->_sleep_controller->publishMsgGoodnight()) {
+    if (!has_deadline_expired) {
+      WS_DEBUG_PRINTLN("[app] Failed to publish Goodnight message, holding off "
+                       "sleep to retry...");
+      return;
+    }
+    WS_DEBUG_PRINTLN("[app] Failed to publish Goodnight message, sleeping "
+                     "anyway (deadline reached)!");
+  }
+
+  // Reset all flags and variables for use in the next loopsleep() (for light
+  // sleep mode)
+  ResetAllControllerFlags();
+  _loop_start_time = 0;
+  _loop_timer_started = false;
+
+  // Disconnect from MQTT Broker and WiFi before sleep to prevent issues with
+  // connection state on-wake
+  if (!Ws->_sdCardV2->isModeOffline() && Ws->_mqttV2 != nullptr) {
+    if (Ws->_mqttV2->disconnect()) {
+      WS_DEBUG_PRINTLN("[app] Disconnected from IO.");
+    } else {
+      WS_DEBUG_PRINTLN("[app] Failed to disconnect from IO.");
+    }
+  }
+  // wait a bit before attempting to disconnect from WiFi
+  delay(500);
+
+  // Attempt to disconnect from WiFi
+  if (disconnect(true)) {
+    WS_DEBUG_PRINTLN("[app] Disconnected from WiFi.");
+  } else {
+    WS_DEBUG_PRINTLN("[app] Failed to disconnect from WiFi.");
+  }
+
+  // Enter sleep
   if (all_controllers_complete) {
-    // Reset all flags and variables for use in the next loopsleep() cycle (if
-    // light sleep)
-    ResetAllControllerFlags();
-    loop_start_time = 0;
-    loop_timer_started = false;
-    // Disconnect from MQTT broker before sleep to prevent issues with
-    // connection state on wake
-    Ws->_mqttV2->disconnect();
-    // Forcibly disconnect from WiFi network and turn off WiFi radio before
-    // sleep to save power and prevent issues with connection state on wake
-    disconnect(true);
-    // Enter sleep
     WS_DEBUG_PRINTLN("[app] All components updated, entering sleep...");
-    Ws->_sleep_controller->StartSleep();
-
-    // For light sleep, we woke up here
-    Ws->_sleep_controller->WakeFromLightSleep();
-    // Reconnect WiFi/MQTT after light sleep wake
-    if (!Ws->_sdCardV2->isModeOffline()) {
-      WS_DEBUG_PRINTLN("[app] Reconnecting network after light sleep wake...");
-      NetworkFSM(true);
-    }
-    // For light sleep, this allows the next loopSleep() cycle to begin
-    return;
-  }
-
-  // Check if run duration timeout exceeded
-  unsigned long run_duration_ms = Ws->_sleep_controller->getRunDurationMs();
-  if (run_duration_ms > 0 && (millis() - loop_start_time) >= run_duration_ms) {
-    // Reset all flags and variables for use in the next loopsleep() cycle (if
-    // light sleep)
-    ResetAllControllerFlags();
-    loop_start_time = 0;
-    loop_timer_started = false;
-    // Enter sleep
+  } else {
     WS_DEBUG_PRINTLN("[app] loopSleep() duration elapsed, entering sleep...");
+  }
+  while (true) {
     Ws->_sleep_controller->StartSleep();
+
     // For light sleep, we woke up here
     Ws->_sleep_controller->WakeFromLightSleep();
-    // Reconnect WiFi/MQTT after light sleep wake (uses 'this' for proper
-    // virtual dispatch)
-    if (!Ws->_sdCardV2->isModeOffline()) {
-      WS_DEBUG_PRINTLN("[app] Reconnecting network after light sleep wake...");
-      NetworkFSM(true);
+    if (Ws->_sdCardV2->isModeOffline())
+      break;
+    // Reconnect WiFi/MQTT after light sleep wake
+    WS_DEBUG_PRINTLN("[app] Reconnecting network after light sleep wake...");
+    NetworkFSM(true);
+    // Sync with IO before sleeping again, an unchanged response is skipped
+    WS_DEBUG_PRINTLN("[app] Checking in after light sleep wake...");
+    if (checkin(WS_TIMEOUT_WAKE_CHECKIN, true)) {
+      // Teal, not green: green means a full boot checkin completed
+      setStatusLEDColor(WS_COLOR_RGB32_TEAL, Ws->status_pixel_brightnessV2);
+      delay(100);
+      setStatusLEDColor(WS_COLOR_RGB32_BLACK, Ws->status_pixel_brightnessV2);
+      break;
     }
-    // For light sleep, this allows the next loopSleep() cycle to begin
-    return;
+    // Save battery: sleep again with the existing config, retry on next wake
+    WS_DEBUG_PRINTLN("[app] Wake checkin failed, going back to sleep...");
+    if (Ws->_mqttV2 != nullptr)
+      Ws->_mqttV2->disconnect();
+    disconnect(true);
   }
+  // For light sleep, this allows the next loopSleep() cycle to begin
 }
 
 /*!
@@ -1279,7 +1742,7 @@ void wippersnapper::loopSleep() {
             in the next loopsleep() cycle.
 */
 void wippersnapper::ResetAllControllerFlags() {
-  Ws->digital_io_controller->ResetFlags();
+  Ws->digital_controller->ResetFlags();
   Ws->analog_controller->ResetFlags();
   Ws->_ds18x20_controller->ResetFlags();
   Ws->_i2c_controller->ResetFlags();
