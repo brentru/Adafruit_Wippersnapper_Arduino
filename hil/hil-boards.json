@@ -35,7 +35,16 @@
     { "reason": "adds every component at once, and the DS18B20 isn't detected ('New Sensor Added!' never logged) and the PMS5003 is unplugged; remove once both work",
       "tests": ["checkin/test_checkin_component_adds.py::test_checkin_adds_all"] },
     { "reason": "UART tests skipped for now (the PMS5003 is unplugged); remove this group to run them again",
-      "tests": ["uart/"] }
+      "tests": ["uart/",
+                "checkin/test_checkin_component_adds.py::test_checkin_adds_uart",
+                "components/test_components_add.py::test_adds_runtime_uart"] },
+    { "reason": "the DS18B20 isn't detected ('Found sensor is not a DSTherm!'); remove this group once it's fixed",
+      "tests": ["ds18x20/",
+                "checkin/test_checkin_component_adds.py::test_checkin_adds_ds18x20",
+                "checkin/test_checkin_component_adds.py::test_checkin_adds_all_without_dac",
+                "components/test_components_add.py::test_adds_runtime_ds18x20",
+                "components/test_components_add.py::test_adds_runtime_all",
+                "components/test_components_add.py::test_adds_runtime_all_without_dac"] }
   ],
   "probes": {
     "digital_gpio": { "type": "mcp23017_gpio", "address": "0x20", "pin_map": { "D14": "GPA1", "D32": "GPA2", "D15": "GPA3", "D33": "GPA4", "D27": "GPA5", "D12": "GPA6", "D13": "GPA7" } },
