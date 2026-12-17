@@ -1052,7 +1052,10 @@ class SerialMonitor:
         Unlike board_reset() this is a real power-on reset and works without
         an auto-reset circuit. The board starts booting as soon as power
         returns, before the port can be reopened, so the first lines of the
-        boot (e.g. the ROM banner) can be missed. The port's name may change;
+        boot (e.g. the ROM banner) can be missed, so with an auto-reset
+        circuit (entry's "auto_reset" is true) the chip is then also reset
+        through EN (board_reset()) once the port is open, and the boot is
+        captured from its first line. The port's name may change;
         self.port is updated. With confirm_off, the port must also be seen
         to disappear while power is off (see power_cycle_board()). Raises
         UhubctlError, PortError if the port doesn't go away or come back in
@@ -1081,6 +1084,10 @@ class SerialMonitor:
                 self._error = e
                 self._cond.notify_all()
             raise
+        if entry.get("auto_reset") is True:
+            # The power-on boot started before the port reopened; reset again
+            # with the port open so no early lines are lost
+            return self.board_reset()
         return self._boot
 
     # -- matching -----------------------------------------------------------

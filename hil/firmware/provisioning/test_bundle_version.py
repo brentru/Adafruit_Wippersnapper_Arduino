@@ -62,14 +62,8 @@ def test_protobuf_bundle_version_reported(board, valid_secrets, flashed_board,
     assert flashed_board.secrets_path is not None
 
     # --- Act ----------------------------------------------------------
-    # 3. Reset the board and capture the boot. With a USB-UART auto-reset
-    #    circuit, reset through EN so the port stays open and the boot is
-    #    captured from its first line; a hub power-cycle re-enumerates the
-    #    port, and the [ws:boot] lines go out before it can be reopened.
-    if board.entry.get("auto_reset") is True:
-        serial.board_reset()
-    else:
-        serial.port_reset(board.entry, timeout=15, **power)
+    # 3. Power-cycle the board's hub port and capture the boot.
+    serial.port_reset(board.entry, timeout=15, **power)
 
     # --- Assert -------------------------------------------------------
     # 4. The tagged boot line reports a semver bundle version, right after
