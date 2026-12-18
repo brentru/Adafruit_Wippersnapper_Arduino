@@ -14,7 +14,8 @@
 # skipped, so a broken build goes red in minutes. Then one of three suites
 # (worked out once, in hil-matrix):
 #   api     - the board's api_tests, which test the firmware's API against
-#             ProtoMQ. Runs on every pull request.
+#             ProtoMQ. Runs on every pull request, one step per component
+#             group (core, io, i2c, sleep, peripherals, other).
 #   full    - api_tests, then system_tests, which reprovision and reflash
 #             the board for every test, so they take much longer. Runs when
 #             a release is published, or by hand: Actions -> Run workflow ->
@@ -413,12 +414,45 @@ jobs:
         env:
           BOARD: ${{ matrix.board }}
         run: ./run_firmware_suite.sh smoke
-      - name: "HIL tests: api"
+      # The api tests run as one step per component group (conftest.py's
+      # API_GROUPS; "other" is any api test in none of them), so each group
+      # has its own result and re-run. Each group flashes the board once.
+      - name: "HIL tests: api core"
         if: ${{ (env.SUITE == 'api' || env.SUITE == 'full') && !cancelled() && steps.smoke.outcome == 'success' }}
         working-directory: hil
         env:
           BOARD: ${{ matrix.board }}
-        run: ./run_firmware_suite.sh api
+        run: ./run_firmware_suite.sh api core
+      - name: "HIL tests: api io"
+        if: ${{ (env.SUITE == 'api' || env.SUITE == 'full') && !cancelled() && steps.smoke.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh api io
+      - name: "HIL tests: api i2c"
+        if: ${{ (env.SUITE == 'api' || env.SUITE == 'full') && !cancelled() && steps.smoke.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh api i2c
+      - name: "HIL tests: api sleep"
+        if: ${{ (env.SUITE == 'api' || env.SUITE == 'full') && !cancelled() && steps.smoke.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh api sleep
+      - name: "HIL tests: api peripherals"
+        if: ${{ (env.SUITE == 'api' || env.SUITE == 'full') && !cancelled() && steps.smoke.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh api peripherals
+      - name: "HIL tests: api other"
+        if: ${{ (env.SUITE == 'api' || env.SUITE == 'full') && !cancelled() && steps.smoke.outcome == 'success' }}
+        working-directory: hil
+        env:
+          BOARD: ${{ matrix.board }}
+        run: ./run_firmware_suite.sh api other
       - name: "HIL tests: system"
         if: ${{ env.SUITE == 'full' && !cancelled() && steps.smoke.outcome == 'success' }}
         working-directory: hil

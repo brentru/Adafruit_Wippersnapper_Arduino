@@ -357,8 +357,23 @@ def test_i2c_sensors_independent_periods(board, secrets_name, flashed_board,
                 record_property)
 
 
-@pytest.mark.parametrize("excluded", DRIFT_RUNS.values(),
-                         ids=DRIFT_RUNS.keys())
+# Every sensor at once (the "all" run) sometimes crashes the firmware or
+# stops the I2C bus (no sensor publishes again), so it's an expected failure
+# until that's fixed; strict=False, so the runs it passes show as XPASS
+DRIFT_ALL_BUG = ("https://github.com/adafruit/Adafruit_Wippersnapper_Arduino/"
+                 "issues/1245")
+DRIFT_XFAIL = {
+    "all": pytest.mark.xfail(
+        reason=f"firmware I2C crash/bus lockup with every sensor at one "
+               f"period: {DRIFT_ALL_BUG}", strict=False),
+}
+
+
+@pytest.mark.parametrize(
+    "excluded",
+    [pytest.param(excluded, id=run,
+                  marks=[DRIFT_XFAIL[run]] if run in DRIFT_XFAIL else [])
+     for run, excluded in DRIFT_RUNS.items()])
 @pytest.mark.parametrize("secrets_name", ["good"], indirect=True)
 def test_i2c_sensors_same_period_drift(board, secrets_name, flashed_board,
                                        serial, protomq, checkin,

@@ -88,6 +88,9 @@ smoke_tests or nightly_tests and another suite:
     "skip_tests": []                  # these are reported as skipped
 
 --suite smoke, nightly, api or system runs only that suite; without it all of them run.
+--group (with --suite api) runs only one of API_GROUPS' component groups of
+the api tests, as CI runs them one step each; --group other runs the api
+tests in no group.
 Tests marked slow (minutes each, e.g. the sleep soak tests) are skipped
 unless --run-slow.
 Omit both lists to run every test. Tests outside the selected lists are
@@ -150,6 +153,16 @@ import hil_protomq  # noqa: E402
 DEFAULT_BOARDS = HIL_DIR / "hil-boards.json"
 DEFAULT_WS_BOARDS_DIR = "~/Wippersnapper_Boards"
 SUITES = ("smoke", "nightly", "api", "system")  # the board entry's <suite>_tests lists
+# The api tests' component groups, for --group: CI runs each as its own step.
+# "other" (computed) is the api tests in none of them.
+API_GROUPS = {
+    "core": ["checkin", "components"],
+    "io": ["digital", "analog", "pwm", "servo"],
+    "i2c": ["i2c"],
+    "sleep": ["sleep"],
+    "peripherals": ["uart", "ds18x20", "pixels", "mqtt_buffers"],
+}
+OTHER_GROUP = "other"
 SECRETS_SUFFIX = ".secrets.json"
 GOOD_SECRETS = "good"  # valid WiFi and IO
 VALID_IO_ONLY = "valid_io_only"
@@ -189,6 +202,9 @@ def pytest_addoption(parser):
     group.addoption("--suite", choices=SUITES,
                     help="run only the board entry's smoke_tests, nightly_tests, "
                          "api_tests or system_tests (default: all of them)")
+    group.addoption("--group", choices=[*API_GROUPS, OTHER_GROUP],
+                    help="with --suite api, run only this group of the api "
+                         "tests (other: the api tests in no group)")
     group.addoption("--run-slow", action="store_true",
                     help="also run tests marked slow (default: skip them)")
 
@@ -313,15 +329,19 @@ def _run_selectors(entry, suite):
 
 
 def pytest_collection_modifyitems(config, items):
-    """Apply the board entry's api_tests/system_tests (per --suite) and
-    skip_tests to the tests under FIRMWARE_DIR, and skip the tests marked
-    slow unless --run-slow."""
+    """Apply the board entry's api_tests/system_tests (per --suite), the
+    --group, and skip_tests to the tests under FIRMWARE_DIR, and skip the
+    tests marked slow unless --run-slow."""
     try:
         entry = load_board_entry(config.getoption("boards"),
                                  config.getoption("board"))
     except pytest.fail.Exception as e:
         raise pytest.UsageError(str(e)) from None
     run = _run_selectors(entry, config.getoption("suite"))
+    api_group = config.getoption("group")
+    if api_group is not None and config.getoption("suite") != "api":
+        raise pytest.UsageError("--group needs --suite api")
+    grouped = [s for sels in API_GROUPS.values() for s in sels]
     api = _test_selectors(entry, "api_tests") or []
     skip = _test_selectors(entry, "skip_tests")
     run_slow = config.getoption("run_slow")
@@ -335,6 +355,11 @@ def pytest_collection_modifyitems(config, items):
         if "::" in item.nodeid:
             test_id += "::" + item.nodeid.split("::", 1)[1]
         if run is not None and not _matches(test_id, run):
+            deselected.append(item)
+            continue
+        if api_group is not None and (
+                _matches(test_id, grouped) if api_group == OTHER_GROUP
+                else not _matches(test_id, API_GROUPS[api_group])):
             deselected.append(item)
             continue
         item.stash[SHARED_FLASH] = _matches(test_id, api)

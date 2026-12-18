@@ -70,6 +70,12 @@ tests that touch the whole stack, run in the order listed: protobuf bundle
 version, WiFi, MQTT, checkin, every component added at once), `api_tests` (component behaviour over the
 API) and `system_tests` (provisioning, network and MQTT failure handling).
 CI runs smoke first and skips the rest if it fails; then api, then system.
+CI runs api as one step per component group (`API_GROUPS` in
+`firmware/conftest.py`): `core` (checkin, components), `io` (digital, analog,
+pwm, servo), `i2c`, `sleep`, `peripherals` (uart, ds18x20, pixels,
+mqtt_buffers) and `other` (any api test in none of them, normally empty).
+Each group flashes the board once and has its own result, JUnit file and
+re-run.
 `nightly_tests` (one test per component) are the nightly canary:
 `nightly-hil.yml` (on the default branch) dispatches `build-hil.yml` with
 `suite=nightly` every night, building the latest `adafruit/migrate-api-v2`.
@@ -79,8 +85,8 @@ CI runs smoke first and skips the rest if it fails; then api, then system.
 self-hosted `ws-hil-01` runner: once per board in `hil-boards.json`, one
 board at a time, `hil-test` re-clones the three Wippersnapper repos,
 downloads that board's `hil-firmware-<board>` build artifact, and runs
-`run_firmware_suite.sh smoke`, then `api` (plus `system` on releases or
-`suite: full`) if smoke passed,
+`run_firmware_suite.sh smoke`, then `api <group>` for each api group
+(plus `system` on releases or `suite: full`) if smoke passed,
 against it. So a PR's HIL check tests the PR's own firmware; if a build
 fails, HIL is skipped. Logs and JUnit XML are uploaded as
 `hil-logs-<board>`. CI only runs on the `brentru` fork, and never for PRs
@@ -363,6 +369,7 @@ Manually, from `hil/` with the venv active:
 ```bash
 pytest firmware --board feather_esp32_v2 --suite smoke --log-cli-level=INFO
 pytest firmware --board feather_esp32_v2 --suite api --log-cli-level=INFO
+pytest firmware --board feather_esp32_v2 --suite api --group i2c --log-cli-level=INFO  # one api group
 pytest firmware --board feather_esp32_v2 --suite system --log-cli-level=INFO
 pytest firmware/provisioning/ --log-cli-level=INFO   # one folder
 pytest firmware -k io_user                           # by name
@@ -378,11 +385,13 @@ The way CI runs them:
 ```bash
 cd hil
 BOARD=feather_esp32_v2 LOG_DIR=/tmp/hil-logs ./run_firmware_suite.sh smoke
-BOARD=feather_esp32_v2 LOG_DIR=/tmp/hil-logs ./run_firmware_suite.sh api
+BOARD=feather_esp32_v2 LOG_DIR=/tmp/hil-logs ./run_firmware_suite.sh api i2c  # one api group
+BOARD=feather_esp32_v2 LOG_DIR=/tmp/hil-logs ./run_firmware_suite.sh api      # all api groups at once
 BOARD=feather_esp32_v2 LOG_DIR=/tmp/hil-logs ./run_firmware_suite.sh system
 ```
 
-This writes `junit-<suite>.xml` and the serial logs to `LOG_DIR`. Create
+This writes `junit-<suite>.xml` (`junit-api-<group>.xml` for a group) and
+the serial logs to `LOG_DIR`. Create
 `LOG_DIR` first.
 
 ## 13. Self-hosted CI runner (optional)
