@@ -33,9 +33,9 @@ from component_adds import (  # noqa: F401
     I2C_DEVICE,
     PIXELS_RED,
     PWM_DUTY,
+    PWM_DUTY_SCALE,
     PWM_FREQ,
     PWM_PERIODS,
-    PWM_RESOLUTION,
     SENSORS,
     SERVO_FREQ,
     SERVO_MIN_US,
@@ -173,7 +173,7 @@ def test_adds_runtime_pwm(board, secrets_name, flashed_board, serial,
     # --- Assert -------------------------------------------------------
     # 5 kHz at the initial write's 50% duty
     assert_pulse(pulse_probe, pulse_pin, PWM_PERIODS, PWM_FREQ,
-                 duty=PWM_DUTY / 2 ** PWM_RESOLUTION)
+                 duty=PWM_DUTY / PWM_DUTY_SCALE)
     _assert_applied(serial, protomq, uid, mark)
 
 

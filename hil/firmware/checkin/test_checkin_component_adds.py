@@ -38,9 +38,9 @@ from component_adds import (  # noqa: F401
     I2C_DEVICE,
     PIXELS_RED,
     PWM_DUTY,
+    PWM_DUTY_SCALE,
     PWM_FREQ,
     PWM_PERIODS,
-    PWM_RESOLUTION,
     SENSORS,
     SERVO_FREQ,
     SERVO_MIN_US,
@@ -133,7 +133,7 @@ def test_checkin_adds_pwm(board, secrets_name, flashed_board, serial,
     # --- Assert -------------------------------------------------------
     # 5 kHz at the initial write's 50% duty
     assert_pulse(pulse_probe, pulse_pin, PWM_PERIODS, PWM_FREQ,
-                 duty=PWM_DUTY / 2 ** PWM_RESOLUTION)
+                 duty=PWM_DUTY / PWM_DUTY_SCALE)
     assert_no_component_errors(protomq, uid)
 
 
@@ -377,8 +377,9 @@ def test_checkin_adds_stress(board, board_definition, secrets_name,
     """One checkin.Response with as many Adds as fit the MQTT buffer: a
     digital input on every board pin (but the 1-Wire pin), the DS18x20,
     the mux and every I2C sensor wired to the DUT, then re-Adds of one
-    digital input (a re-Add replaces the pin) up to the size limit. The
-    DUT must apply every Add, finish checkin, and run them all."""
+    digital input up to the size limit (checkin skips a re-Add identical
+    to one it applied). The DUT must apply every distinct Add, skip every
+    re-Add, finish checkin, and run them all."""
     # --- Arrange ------------------------------------------------------
     pins = [p["name"] for p in
             board_definition.definition["components"]["digitalPins"]
@@ -416,9 +417,17 @@ def test_checkin_adds_stress(board, board_definition, secrets_name,
              pad_pin, len(adds["i2cAdds"]), size, limit)
 
     def expect_adds():
-        # In field-number order: digital, ds18x20, then i2c
+        # In field-number order: digital, ds18x20, then i2c. Checkin skips
+        # a re-Add identical to one it already applied, so only the first
+        # Add of each pin is applied
+        seen = set()
         for pin in digital:
-            expect_digital(serial, pin, D_INPUT)
+            if pin in seen:
+                serial.expect(r"^\[checkin\] Component unchanged, skipping$",
+                              timeout=5)
+            else:
+                seen.add(pin)
+                expect_digital(serial, pin, D_INPUT)
         expect_ds18x20(serial)
         expect_mux(serial)
         for dev, _, _, _, _ in sensors:
@@ -437,8 +446,11 @@ def test_checkin_adds_stress(board, board_definition, secrets_name,
     assert size in rx, f"no B2D rx len={size}; got {rx}"
     added = sum(1 for l in serial.lines(boot)
                 if l.text == "[digital] Added new pin:")
-    assert added == len(digital), (f"{added} digital Adds logged, expected "
-                                   f"{len(digital)}")
+    assert added == len(set(digital)), (
+        f"{added} digital Adds logged, expected {len(set(digital))}")
+    skipped = sum(1 for l in serial.lines(boot)
+                  if l.text == "[checkin] Component unchanged, skipping")
+    assert skipped == pad, f"{skipped} re-Adds skipped, expected {pad}"
     serial.assert_none(r"component adds failed|ERROR \[RESET\]|"
                        r"larger than buffer size", since=boot)
     assert_no_component_errors(protomq, uid)

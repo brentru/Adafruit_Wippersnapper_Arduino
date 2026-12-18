@@ -38,10 +38,11 @@
       "tests": ["uart/",
                 "checkin/test_checkin_component_adds.py::test_checkin_adds_uart",
                 "components/test_components_add.py::test_adds_runtime_uart"] },
-    { "reason": "the DS18B20 isn't detected ('Found sensor is not a DSTherm!'); remove this group once it's fixed",
+    { "reason": "the DS18B20 isn't hooked up to the bench ('Found sensor is not a DSTherm!'); remove this group once it's wired",
       "tests": ["ds18x20/",
                 "checkin/test_checkin_component_adds.py::test_checkin_adds_ds18x20",
                 "checkin/test_checkin_component_adds.py::test_checkin_adds_all_without_dac",
+                "checkin/test_checkin_component_adds.py::test_checkin_adds_stress",
                 "components/test_components_add.py::test_adds_runtime_ds18x20",
                 "components/test_components_add.py::test_adds_runtime_all",
                 "components/test_components_add.py::test_adds_runtime_all_without_dac"] }

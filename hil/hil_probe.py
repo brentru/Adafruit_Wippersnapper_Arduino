@@ -817,9 +817,15 @@ class PulseInProbe:
             while len(recording.lengths()) < count:
                 if time.monotonic() - start > timeout:
                     got = len(recording.lengths())
+                    edges = recording.edges
+                    t0 = edges[0][0] if edges else 0
+                    first = " ".join(f"{'R' if e[1] else 'F'}@{(e[0] - t0) / 1000:.1f}"
+                                     for e in edges[:8])
                     raise ProbeTimeout(
                         f"{dut_pin}: only {got} of {count} pulses within "
-                        f"{timeout}s, is it toggling?")
+                        f"{timeout}s, is it toggling? ({len(edges)} edges, "
+                        f"overflowed={recording.overflowed}, "
+                        f"dropped={recording.dropped()}, first {first})")
                 time.sleep(0.005)
         finally:
             recording.stop()

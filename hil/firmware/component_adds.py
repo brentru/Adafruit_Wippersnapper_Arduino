@@ -45,10 +45,13 @@ SERVO_MIN_US = 500
 SERVO_MAX_US = 2500
 SERVO_PERIODS = 25
 PULSE_WIDTH_TOLERANCE = 7
-# PWM: the broker's defaults, and the Add's initial write, 50% duty
+# PWM: the broker's defaults, and the Add's initial write, 50% duty.
+# pwm.Write.duty_cycle is a fixed 0-65535 scale whatever the pin's
+# resolution (the firmware scales it), so the duty is PWM_DUTY / PWM_DUTY_SCALE
 PWM_FREQ = 5000
 PWM_RESOLUTION = 12
-PWM_DUTY = 2048
+PWM_DUTY_SCALE = 2 ** 16
+PWM_DUTY = PWM_DUTY_SCALE // 2
 PWM_PERIODS = 100
 PROBE_DUTY_ERROR = 0.006  # Pi GPIO probe jitter at 5 kHz: seen up to +/-0.53%
 PERIOD_TOLERANCE = 0.005
@@ -400,7 +403,7 @@ def run_adds_all(request, board_definition, serial, protomq, probe,
     assert_digital_in(protomq, probe, uid, DIGITAL_IN)
     assert_digital_out(serial, protomq, probe, uid, DIGITAL_OUT)
     assert_pulse(pulse_probe, pulse_pin, PWM_PERIODS, PWM_FREQ,
-                 duty=PWM_DUTY / 2 ** PWM_RESOLUTION)
+                 duty=PWM_DUTY / PWM_DUTY_SCALE)
     if onewire_pin is not None:
         assert_ds18x20(protomq, uid, onewire_pin)
     if with_analog:
