@@ -1,0 +1,23 @@
+pyserial~=3.5
+# CI flashes with the venv's esptool (run_firmware_suite.sh puts venv/bin on PATH);
+# the runner user can't see a pipx install in another user's home. Same
+# version as the bench's pipx esptool.
+esptool==5.5.0
+pytest>=8
+pytest-rerunfailures>=14
+pytest-timeout>=2.3
+adafruit-circuitpython-ahtx0
+adafruit-circuitpython-bme680
+adafruit-circuitpython-mcp230xx
+adafruit-circuitpython-ens160
+adafruit-circuitpython-gps
+adafruit-circuitpython-ina219
+adafruit-circuitpython-max1704x
+adafruit-circuitpython-max44009
+adafruit-circuitpython-mlx90632
+adafruit-circuitpython-sen6x
+adafruit-circuitpython-tca9548a
+adafruit-circuitpython-vcnl4040
+gpiod
+lgpio
+openai>=1.60

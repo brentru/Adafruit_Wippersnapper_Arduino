@@ -57,6 +57,31 @@ bool GPSController::Router(pb_istream_t *stream) {
   case ws_gps_B2D_remove_tag:
     res = Handle_GpsDeviceRemove(&b2d.payload.remove);
     break;
+  case ws_gps_B2D_modify_tag: {
+    // Modify = Remove the old component, then Add the new one. Bail before
+    // removing anything if there is no Add to replace it with.
+    auto &m = b2d.payload.modify;
+    if (!m.has_add) {
+      if (m.has_remove && m.remove.has_remove_uart) {
+        Ws->error_handler->publishComponentError(
+            m.remove.remove_uart.descriptor,
+            "Modify requires an Add, nothing was removed");
+      } else {
+        Ws->error_handler->publishComponentError(
+            m.has_remove && m.remove.has_remove_i2c
+                ? m.remove.remove_i2c.descriptor
+                : ws_i2c_Descriptor{},
+            "Modify requires an Add, nothing was removed");
+      }
+      res = false;
+      break;
+    }
+    if (m.has_remove) {
+      (void)Handle_GpsDeviceRemove(&m.remove);
+    }
+    res = Handle_GpsDeviceAddOrReplace(&m.add);
+    break;
+  }
   default:
     WS_DEBUG_PRINTLN("[gps] WARNING: Unsupported GPS payload");
     res = false;
@@ -91,7 +116,18 @@ bool GPSController::Handle_GpsDeviceAddOrReplace(ws_gps_Add *msg) {
     }
     _ports.push_back(uart_hw);
 
-    did_add = AddGPS(uart_hw->GetHardwareSerial(), &msg->config);
+    if (uart_hw->GetHardwareSerial() != nullptr) {
+      did_add = AddGPS(uart_hw->GetHardwareSerial(), &msg->config);
+#if HAS_SW_SERIAL
+    } else if (uart_hw->GetSoftwareSerial() != nullptr) {
+      // e.g. ESP8266, where UARTHardware picks SoftwareSerial
+      did_add =
+          AddSoftwareSerialGPS(uart_hw->GetSoftwareSerial(), &msg->config);
+#endif // HAS_SW_SERIAL
+    } else {
+      WS_DEBUG_PRINTLN("[gps] ERROR: UART port has no serial instance!");
+      return false;
+    }
   } else if (msg->has_add_i2c) {
     // I2C transport path
     WS_DEBUG_PRINTLN("[gps] Configuring GPS via I2C transport...");
@@ -174,7 +210,37 @@ bool GPSController::AddGPS(HardwareSerial *serial, ws_gps_Config *gps_config) {
     delete gps_hw;
     return false;
   }
+  return BeginUartGPS(gps_hw, gps_config);
+}
 
+/*!
+ * @brief Adds a GPS hardware instance on a software serial port (e.g. ESP8266
+ *        SoftwareSerial) to the controller.
+ * @param serial Pointer to the already-started software serial, as a Stream.
+ * @param gps_config Pointer to the GPS configuration message.
+ * @return True if the GPS was added successfully, false otherwise.
+ */
+bool GPSController::AddSoftwareSerialGPS(Stream *serial,
+                                         ws_gps_Config *gps_config) {
+  GPSHardware *gps_hw = new GPSHardware();
+
+  if (!gps_hw->SetSoftwareSerialInterface(serial)) {
+    WS_DEBUG_PRINTLN("[gps] ERROR: Failed to set GPS software UART interface!");
+    delete gps_hw;
+    return false;
+  }
+  return BeginUartGPS(gps_hw, gps_config);
+}
+
+/*!
+ * @brief Initializes and configures a UART GPS whose interface is already set,
+ *        then adds it to the controller. Deletes gps_hw on failure.
+ * @param gps_hw Pointer to the GPS hardware instance.
+ * @param gps_config Pointer to the GPS configuration message.
+ * @return True if the GPS was added successfully, false otherwise.
+ */
+bool GPSController::BeginUartGPS(GPSHardware *gps_hw,
+                                 ws_gps_Config *gps_config) {
   if (!gps_hw->begin()) {
     WS_DEBUG_PRINTLN("[gps] ERROR: Failed to initialize GPS hardware!");
     delete gps_hw;

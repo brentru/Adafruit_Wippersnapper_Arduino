@@ -24,8 +24,7 @@
 #include <map>
 #include <protos/i2c.pb.h>
 
-struct DecodedSetting;    ///< Forward declaration
-#define NO_MUX_CH 0xFFFF; ///< No MUX channel specified
+struct DecodedSetting; ///< Forward declaration
 
 /*! Size of the device name buffer, exactly matches ws_i2c_Add.name in
     i2c.pb.h */
@@ -155,7 +154,26 @@ public:
       @brief    Checks if the I2C driver is attached to an I2C MUX.
       @returns  True if the I2C driver uses an I2C MUX, False otherwise.
   */
-  bool HasMux() { return _i2c_mux_channel != NO_MUX_CH; }
+  bool HasMux() { return _i2c_mux_addr != 0; }
+
+  /*!
+      @brief    Validates an i2c device's sensor types. Static so it can be
+                called before a driver is constructed.
+      @param    types
+                Pointer to an array of TypesEntry objects.
+      @param    types_count
+                The number of sensor types in the array.
+      @returns  True if all sensor types are valid, False if any entry has
+                an unspecified sensor type.
+  */
+  static bool ValidateSensorTypes(const ws_i2c_Add_TypesEntry *types,
+                                  size_t types_count) {
+    for (size_t i = 0; i < types_count; i++) {
+      if (types[i].value == ws_sensor_Type_T_UNSPECIFIED)
+        return false;
+    }
+    return true;
+  }
 
   /*!
       @brief    Configures an i2c device's sensors.
@@ -976,7 +994,7 @@ public:
       @brief    Base implementation - Reads a object pm10 std. sensor and
                 converts the reading into the expected SI unit.
       @param    pm10StdEvent
-                pm10 std. sensor reading, in ppm.
+                pm10 std. sensor reading, in µg/m³.
       @returns  True if the sensor event was obtained successfully, False
                 otherwise.
   */
@@ -986,7 +1004,7 @@ public:
       @brief    Base implementation - Reads a object pm10 env. sensor and
                 converts the reading into the expected SI unit.
       @param    pm10EnvEvent
-                pm10 env. sensor reading, in ppm.
+                pm10 env. sensor reading, in µg/m³.
       @returns  True if the sensor event was obtained successfully, False
                 otherwise.
   */
@@ -996,7 +1014,7 @@ public:
       @brief    Base implementation - Reads a object pm25 std. sensor and
                 converts the reading into the expected SI unit.
       @param    pm25StdEvent
-                pm25 std. sensor reading, in ppm.
+                pm25 std. sensor reading, in µg/m³.
       @returns  True if the sensor event was obtained successfully, False
                 otherwise.
   */
@@ -1006,7 +1024,7 @@ public:
       @brief    Base implementation - Reads a object pm25 env. sensor and
                 converts the reading into the expected SI unit.
       @param    pm25EnvEvent
-                pm25 env. sensor reading, in ppm.
+                pm25 env. sensor reading, in µg/m³.
       @returns  True if the sensor event was obtained successfully, False
                 otherwise.
   */
@@ -1016,7 +1034,7 @@ public:
       @brief    Base implementation - Reads a object pm100 std. sensor and
                 converts the reading into the expected SI unit.
       @param    pm100StdEvent
-                pm100 std. sensor reading, in ppm.
+                pm100 std. sensor reading, in µg/m³.
       @returns  True if the sensor event was obtained successfully, False
                 otherwise.
   */
@@ -1028,7 +1046,7 @@ public:
       @brief    Base implementation - Reads a object pm100 env. sensor and
                 converts the reading into the expected SI unit.
       @param    pm100EnvEvent
-                pm100 env. sensor reading, in ppm.
+                pm100 env. sensor reading, in µg/m³.
       @returns  True if the sensor event was obtained successfully, False
                 otherwise.
   */
@@ -1194,10 +1212,6 @@ public:
 
   // Maps SensorType to function calls
   std::map<ws_sensor_Type, fnGetEvent> SensorEventHandlers = {
-      {ws_sensor_Type_T_UNSPECIFIED,
-       [this](sensors_event_t *event) -> bool {
-         return this->getEventRaw(event);
-       }},
       {ws_sensor_Type_T_LIGHT,
        [this](sensors_event_t *event) -> bool {
          return this->getEventLight(event);
