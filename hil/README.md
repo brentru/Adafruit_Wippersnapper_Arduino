@@ -176,7 +176,17 @@ input-only on the ESP32: they can't drive PWM, OneWire or pixels.
   and the DotStar clock line is undriven. Don't add a pull-up to GPIO12: it
   sets the flash voltage to 1.8 V and the board won't boot.
 - **I2C devices** on port 0: `0x36 0x3a 0x40 0x4a 0x53 0x60 0x70 0x77`, plus a
-  PCA9546 mux at `0x70` (ch0: `0x10`, ch2: `0x38`, ch3: `0x38`).
+  PCA9546 mux at `0x70` (ch0: `0x10`, ch2: `0x38`).
+- **Mux ch3 AHT20 removed (2026-12-18):** a second AHT20 (`0x38`) on mux ch3
+  made the board's scans report runs of phantom addresses after `0x38`
+  (e.g. `0x39`-`0x5e`) on ch2 or ch3, and the AHT20s intermittently failed
+  to initialize. With it unplugged, ch2 scans clean every time. It's
+  probably a bad AHT20 (or its cable), but swapping the two wasn't tried,
+  so two same-address sensors interfering through the mux isn't ruled out.
+  It's unplugged and out of `hil-boards.json`'s mux `channels`, so the
+  tests that need one address on two channels
+  (`test_i2c_mux_same_address`) skip. Re-add `"3": ["0x38"]` once a
+  working AHT20 is back on ch3.
 - **PulseIn self-check** (`tests_hil_board_utils/test_ao00_pulsein_selfcheck.py`)
   uses a jumper from Pi GPIO12 (or the `HIL_AO00_PWM_GPIO` pin) -> 1 kΩ ->
   GPIO16. Take that jumper off before running `pwm/`.
