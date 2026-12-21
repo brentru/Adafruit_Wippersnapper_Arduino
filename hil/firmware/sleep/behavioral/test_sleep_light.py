@@ -254,10 +254,10 @@ def test_sleep_light_ext0(board, secrets_name, flashed_board, serial,
     expect_wake_checkin_reapplies(serial, sh.ext0_armed_re(v))
     serial.expect(r"^Completed checkin process!$", timeout=CHECKIN_TIMEOUT)
 
-    # 5. ...publishes the pin, idle again, and sleeps again, staying asleep:
-    # run() stays in loopSleep()
+    # 5. ...publishes the level that woke it, then the pin idle again, and
+    # sleeps again, staying asleep: run() stays in loopSleep()
     sh.expect_ext0_pin_published(serial, protomq, uid, v.idle,
-                                 entering_loop=False)
+                                 entering_loop=False, woke=v.level)
     sh.expect_goodnight_and_sleep(serial, protomq, uid, "light",
                                   configured=False, entering_loop=False)
     sh.assert_stays_asleep(board, serial, protomq, uid, HOLD_S,
@@ -357,7 +357,7 @@ def run_i2c_sleep(board, serial, protomq, checkin, board_definition, probe,
             # 4. A reading each, then sleep again
             slept_at, latencies = sh.i2c_readings_then_sleep(
                 serial, protomq, uid, "light", sensors, variant, label,
-                misses, entering_loop=False)
+                misses, entering_loop=False, pin_woke=variant is not None)
             rows.append((cycle, asleep, reported,
                          *(f"{latencies.get(n, float('nan')):.2f}"
                            for n in names)))

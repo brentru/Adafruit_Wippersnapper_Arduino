@@ -231,9 +231,10 @@ def test_sleep_modify_ext0_level(board, secrets_name, flashed_board, serial,
     # "Pull: DOWN": ext0 took the pin's new digital component's pull
     serial.expect(sh.ext0_armed_re(NEW), timeout=CHECKIN_TIMEOUT)
     serial.expect(r"^Sleep Enabled: YES$", timeout=5)
-    # ...publishes the released pin, now pulled LOW, and sleeps again
+    # ...publishes the level that woke it (the old press, LOW), then the
+    # released pin, now pulled LOW, if that differs, and sleeps again
     sh.expect_ext0_pin_published(serial, protomq, uid, NEW.idle,
-                                 entering_loop=mode == "deep")
+                                 entering_loop=mode == "deep", woke=OLD.level)
     slept_at = sh.expect_goodnight_and_sleep(serial, protomq, uid, mode,
                                              configured=False,
                                              entering_loop=False)
@@ -262,7 +263,7 @@ def test_sleep_modify_ext0_level(board, secrets_name, flashed_board, serial,
         serial.expect(r"^Completed checkin process!$",
                       timeout=CHECKIN_TIMEOUT)
     sh.expect_ext0_pin_published(serial, protomq, uid, NEW.idle,
-                                 entering_loop=mode == "deep")
+                                 entering_loop=mode == "deep", woke=NEW.level)
     sh.expect_goodnight_and_sleep(serial, protomq, uid, mode,
                                   configured=False, entering_loop=False)
     sh.assert_stays_asleep(board, serial, protomq, uid, HOLD_S, wake_re)

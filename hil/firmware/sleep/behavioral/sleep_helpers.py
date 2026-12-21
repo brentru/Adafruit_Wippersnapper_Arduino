@@ -319,16 +319,33 @@ def expect_ext0_pin_on_broker(protomq, uid, value):
     assert got == value, f"expected {EXT0_PIN} {int(value)}: {event}"
 
 
-def expect_ext0_pin_published(serial, protomq, uid, value, entering_loop):
+def ext0_published_values(value, woke=None):
+    """The wake pin's values loopSleep() publishes before the goodnight:
+    [value] (its live level), or after an ext0 wake (woke: the level that
+    woke the device) [woke], then value if it differs: a short press reads
+    pressed, then released."""
+    if woke is None or woke == value:
+        return [woke if woke is not None else value]
+    return [woke, value]
+
+
+def expect_ext0_pin_published(serial, protomq, uid, value, entering_loop,
+                              woke=None):
     """loopSleep() publishes the wake pin's level once per wake, before the
-    goodnight: value. entering_loop: run() enters loopSleep() first (once
-    per boot)."""
+    goodnight: value. After an ext0 wake (woke: the level that woke the
+    device), DigitalController::update() first publishes woke, then value
+    only if it differs (ext0_published_values()). entering_loop: run()
+    enters loopSleep() first (once per boot)."""
     if entering_loop:
         serial.expect(r"^\[app\] Sleep enabled, entering loopSleep\(\)$",
                       timeout=GOODNIGHT_TIMEOUT)
-    serial.expect(rf"^\[digital\] Publish Event: {EXT0_PIN} \| value: "
-                  rf"{int(value)}$", timeout=GOODNIGHT_TIMEOUT)
-    expect_ext0_pin_on_broker(protomq, uid, value)
+    if woke is not None:
+        serial.expect(r"^\[digital\] Publishing the level that woke the "
+                      r"device$", timeout=GOODNIGHT_TIMEOUT)
+    for published in ext0_published_values(value, woke):
+        serial.expect(rf"^\[digital\] Publish Event: {EXT0_PIN} \| value: "
+                      rf"{int(published)}$", timeout=GOODNIGHT_TIMEOUT)
+        expect_ext0_pin_on_broker(protomq, uid, published)
 
 
 def assert_stays_asleep(board, serial, protomq, uid, hold_s, wake_re):
@@ -472,12 +489,13 @@ def assert_none_added_since(serial, since, label):
 
 
 def i2c_readings_then_sleep(serial, protomq, uid, mode, sensors, variant,
-                            label, misses, entering_loop):
+                            label, misses, entering_loop, pin_woke=False):
     """After a checkin (its complete the broker's last expected D2B
     message): the DUT says goodnight and sleeps in mode, having published
     exactly one i2c.Event per sensor, each within I2C_PERIOD of the
     checkin completing and before the goodnight (and, if variant, the
-    ext0 pin once, idle). Readings are checked against their plausible
+    ext0 pin once, idle, or after an ext0 wake (pin_woke) the level that
+    woke it, then idle: ext0_published_values()). Readings are checked against their plausible
     ranges. Returns (the DUT's last line before sleeping's time, {sensor
     name: seconds from checkin complete to its reading})."""
     import i2c_helpers as i2c
@@ -511,9 +529,11 @@ def i2c_readings_then_sleep(serial, protomq, uid, mode, sensors, variant,
                 if complete_at <= t <= goodnight_at
                 and e.get("pin") == EXT0_PIN]
         values = [e.get("value", {}).get("boolValue", False) for e in pins]
-        if values != [variant.idle]:
+        expected = ext0_published_values(
+            variant.idle, variant.level if pin_woke else None)
+        if values != expected:
             misses.append(f"{label}: {EXT0_PIN} published {values} before "
-                          f"goodnight, expected [{variant.idle}]")
+                          f"goodnight, expected {expected}")
     return slept_at, latencies
 
 

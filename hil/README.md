@@ -177,6 +177,19 @@ input-only on the ESP32: they can't drive PWM, OneWire or pixels.
   sets the flash voltage to 1.8 V and the board won't boot.
 - **I2C devices** on port 0: `0x36 0x3a 0x40 0x4a 0x53 0x60 0x70 0x77`, plus a
   PCA9546 mux at `0x70` (ch0: `0x10`, ch2: `0x38`).
+- **Mux tests off until v2.x (2026-12-21):** v2.0 doesn't ship I2C mux
+  support, so `hil-boards.json`'s `skip_tests` skips `i2c/test_i2c_mux.py`
+  and `test_i2c_probe.py`'s `test_i2c_probe_mux` and
+  `test_i2c_probe_mux_not_added`. The PCA9546 stays wired and in the
+  `i2c_bus` probe. The ch2 AHT20 behind it intermittently stops answering
+  (~1 in 10 runs of `test_i2c_mux_remove_child_wrong_channel`); when that
+  happens inside `Adafruit_AHTX0::getEvent()`, whose busy-wait has no
+  timeout (`getStatus()` returns `0xFF` on a failed read, which reads as
+  busy), the firmware hangs until its 60 s WDT. Look at both before
+  re-enabling them for v2.x. The "every component" adds tests
+  (`test_*_adds_all*`, `test_checkin_adds_stress`) also add the mux; they're
+  skipped for other reasons for now, but drop the mux from them, or expect
+  it, when those come back before v2.x.
 - **Mux ch3 AHT20 removed (2026-12-18):** a second AHT20 (`0x38`) on mux ch3
   made the board's scans report runs of phantom addresses after `0x38`
   (e.g. `0x39`-`0x5e`) on ch2 or ch3, and the AHT20s intermittently failed

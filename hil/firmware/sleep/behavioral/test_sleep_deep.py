@@ -213,7 +213,7 @@ def run_i2c_sleep(board, serial, protomq, checkin, board_definition, probe,
             # 4. A reading each, then sleep again
             slept_at, latencies = sh.i2c_readings_then_sleep(
                 serial, protomq, uid, "deep", sensors, variant, label,
-                misses, entering_loop=True)
+                misses, entering_loop=True, pin_woke=variant is not None)
             rows.append((cycle, asleep, reported,
                          *(f"{latencies.get(n, float('nan')):.2f}"
                            for n in names)))
@@ -307,9 +307,10 @@ def test_sleep_deep_ext0(board, secrets_name, flashed_board, serial, protomq,
     serial.expect(sh.ext0_armed_re(v), timeout=5)
     serial.expect(r"^Sleep Enabled: YES$", timeout=5)
 
-    # 5. ...publishes the pin, idle again, and sleeps again, staying asleep
+    # 5. ...publishes the level that woke it, then the pin idle again, and
+    # sleeps again, staying asleep
     sh.expect_ext0_pin_published(serial, protomq, uid, v.idle,
-                                 entering_loop=True)
+                                 entering_loop=True, woke=v.level)
     sh.expect_goodnight_and_sleep(serial, protomq, uid, "deep",
                                   configured=False, entering_loop=False)
     sh.assert_stays_asleep(board, serial, protomq, uid, HOLD_S, WAKE_RE)
