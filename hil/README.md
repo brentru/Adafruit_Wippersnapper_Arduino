@@ -175,13 +175,17 @@ input-only on the ESP32: they can't drive PWM, OneWire or pixels.
   presents high impedance at reset. The MCP23017 pins are inputs with no pull,
   and the DotStar clock line is undriven. Don't add a pull-up to GPIO12: it
   sets the flash voltage to 1.8 V and the board won't boot.
-- **I2C devices** on port 0: `0x36 0x3a 0x40 0x4a 0x53 0x60 0x70 0x77`, plus a
-  PCA9546 mux at `0x70` (ch0: `0x10`, ch2: `0x38`).
-- **Mux tests off until v2.x (2026-12-21):** v2.0 doesn't ship I2C mux
-  support, so `hil-boards.json`'s `skip_tests` skips `i2c/test_i2c_mux.py`
-  and `test_i2c_probe.py`'s `test_i2c_probe_mux` and
-  `test_i2c_probe_mux_not_added`. The PCA9546 stays wired and in the
-  `i2c_bus` probe. The ch2 AHT20 behind it intermittently stops answering
+- **I2C devices** on port 0: `0x36 0x3a 0x40 0x4a 0x53 0x60 0x77`. No mux
+  (see below).
+- **Mux tests off, mux unplugged, until v2.x (2026-12-21):** v2.0 doesn't
+  ship I2C mux support, so `hil-boards.json`'s `skip_tests` skips
+  `i2c/test_i2c_mux.py` and `test_i2c_probe.py`'s `test_i2c_probe_mux` and
+  `test_i2c_probe_mux_not_added`, and the PCA9546 (`0x70`; ch0: VEML7700
+  `0x10`, ch2: AHT20 `0x38`) is unplugged from the bus and out of the
+  `i2c_bus` probe (its `0x70` address and `mux` block). To bring it back,
+  plug it in and restore `"0x70"` in `addresses` and
+  `"mux": { "type": "pca9546", "address": "0x70", "channels": { "0":
+  ["0x10"], "2": ["0x38"] } }`. The ch2 AHT20 behind it intermittently stops answering
   (~1 in 10 runs of `test_i2c_mux_remove_child_wrong_channel`); when that
   happens inside `Adafruit_AHTX0::getEvent()`, whose busy-wait has no
   timeout (`getStatus()` returns `0xFF` on a failed read, which reads as
