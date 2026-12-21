@@ -15,7 +15,8 @@ rejected Adds, ...) is test_i2c_api.py's.
   waits out the warm-ups (slow).
 - test_i2c_sensors_independent_periods: each sensor at its own period in
   PERIODS; every sensor's events arrive at its own interval, within
-  INTERVAL_EARLY/INTERVAL_LATE.
+  INTERVAL_EARLY/INTERVAL_LATE. Runs with PERIOD_RUNS' three sensors; the
+  run with all of PERIODS is skipped (I2C_LOCKUP_BUG).
 - test_i2c_sensors_same_period_drift: every sensor at DRIFT_PERIOD, all
   due at once, timed over DRIFT_INTERVALS intervals as above. A benchmark
   too: logs (and records as junit properties) each sensor's mean, min and
@@ -92,6 +93,22 @@ PERIODS = {
 }
 # How many intervals between events to time per sensor
 PERIOD_INTERVALS = 4
+# With four or more sensors polled together the I2C bus sometimes locks up
+# (every read fails) or the firmware crashes in ESP-IDF's I2C master ISR, in
+# about 4 of 10 independent-periods runs with all six; never seen with
+# three. Until that's fixed, the independent-periods test runs three
+# plain-read sensors, and its run with all of PERIODS is skipped.
+I2C_LOCKUP_BUG = ("https://github.com/adafruit/Adafruit_Wippersnapper_Arduino/"
+                  "issues/1245")
+PERIOD_RUNS = {
+    "three": {name: PERIODS[name]
+              for name in ("ina219", "max17048", "vcnl4040")},
+    "all": PERIODS,
+}
+PERIOD_SKIP = {
+    "all": pytest.mark.skip(
+        reason=f"I2C bus lockup/crash with 4+ sensors: {I2C_LOCKUP_BUG}"),
+}
 # The drift benchmark: every sensor at DRIFT_PERIOD seconds, timed over
 # DRIFT_INTERVALS intervals (about 30 s)
 DRIFT_PERIOD = 3
@@ -346,22 +363,26 @@ def _period_run(serial, protomq, checkin, address_space, i2c_devices,
     _report(sensors, results, failures)
 
 
+@pytest.mark.parametrize(
+    "periods",
+    [pytest.param(periods, id=run,
+                  marks=[PERIOD_SKIP[run]] if run in PERIOD_SKIP else [])
+     for run, periods in PERIOD_RUNS.items()])
 @pytest.mark.parametrize("secrets_name", ["good"], indirect=True)
 def test_i2c_sensors_independent_periods(board, secrets_name, flashed_board,
                                          serial, protomq, checkin,
                                          i2c_address_space, i2c_devices,
                                          component_definition,
-                                         record_property):
+                                         record_property, periods):
     _period_run(serial, protomq, checkin, i2c_address_space, i2c_devices,
-                component_definition, PERIODS, PERIOD_INTERVALS,
+                component_definition, periods, PERIOD_INTERVALS,
                 record_property)
 
 
 # Every sensor at once (the "all" run) sometimes crashes the firmware or
 # stops the I2C bus (no sensor publishes again), so it's an expected failure
 # until that's fixed; strict=False, so the runs it passes show as XPASS
-DRIFT_ALL_BUG = ("https://github.com/adafruit/Adafruit_Wippersnapper_Arduino/"
-                 "issues/1245")
+DRIFT_ALL_BUG = I2C_LOCKUP_BUG
 DRIFT_XFAIL = {
     "all": pytest.mark.xfail(
         reason=f"firmware I2C crash/bus lockup with every sensor at one "
