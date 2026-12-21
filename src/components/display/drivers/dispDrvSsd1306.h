@@ -60,13 +60,16 @@ public:
       @returns  True if initialized successfully, False otherwise.
   */
   bool begin() override {
+    // Adafruit_SSD1306::begin() only fails on an allocation error, so check
+    // that a display answers before reporting it as added
+    _i2c->beginTransmission((uint8_t)_address);
+    if (_i2c->endTransmission() != 0)
+      return false;
+
     // Attempt to create and allocate a SSD1306 obj.
-    if (strcasecmp(_panel, "128x32featherwing") == 0) {
-      // FeatherWing needs swapped w/h ctor args
-      _display = new Adafruit_SSD1306(_height, _width, _i2c);
-    } else {
-      _display = new Adafruit_SSD1306(_width, _height, _i2c);
-    }
+    // NOTE: The 128x32 FeatherWing is a plain 128x32 panel. Only the SH1107
+    // 128x64 FeatherWing needs its w/h swapped.
+    _display = new Adafruit_SSD1306(_width, _height, _i2c);
     if (!_display->begin(SSD1306_SWITCHCAPVCC, _address))
       return false;
     // Apply rotation (0-3, 90deg clockwise increments)
