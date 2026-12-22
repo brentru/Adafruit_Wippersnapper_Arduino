@@ -12,8 +12,8 @@
  * BSD license, all text here must be included in any redistribution.
  *
  */
-#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
 #include "hardware.h"
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
 #ifdef ARDUINO_ARCH_ESP32
 #include <stdlib.h>
 // Stored in RTC memory to persist across sleep cycles
@@ -24,6 +24,16 @@ RTC_DATA_ATTR ws_sleep_SleepMode
                 ///< cycles
 RTC_DATA_ATTR static uint32_t sleep_cycles;
 RTC_DATA_ATTR static char log_filename_rtc[64];
+RTC_DATA_ATTR static ws_sleep_Ext0Config
+    ext0_config_rtc; ///< Last ext0 wakeup config that was successfully armed,
+                     ///< persists across sleep cycles
+RTC_DATA_ATTR static uint32_t
+    timer_duration_rtc; ///< Last configured timer wakeup duration, in
+                        ///< seconds (0 = none), persists across sleep cycles
+RTC_DATA_ATTR static ws_digital_Direction
+    ext0_pull_direction_rtc; ///< Pull direction of the last ext0 wakeup pin
+                             ///< that was successfully armed, persists across
+                             ///< sleep cycles
 /*!
     @brief  Sleep hardware constructor for ESP32x MCUs.
 */
@@ -40,6 +50,8 @@ static uint32_t cnt_soft_rtc = 0;
 static ws_sleep_SleepMode sleep_mode = ws_sleep_SleepMode_S_DEEP;
 static uint32_t sleep_cycles = 0;
 static char log_filename_rtc[64] = {0};
+static uint32_t timer_duration_rtc =
+    0; ///< Last configured timer wakeup duration, in seconds (0 = none)
 /*!
     @brief  Sleep hardware constructor for RP2350.
 */
@@ -63,6 +75,38 @@ SleepHardware::~SleepHardware() {}
 void SleepHardware::GetSleepWakeupCause() {
 #ifdef ARDUINO_ARCH_ESP32
   _wakeup_cause = esp_sleep_get_wakeup_cause();
+#endif
+}
+
+/*!
+    @brief  Gets the pin that woke the device, if a pin did, and the level
+            that triggered the wakeup. Call right after waking, the next
+            sleep config may arm another pin.
+    @param  pin
+            Out: the pin number.
+    @param  level
+            Out: the electrical level that woke the device, True for HIGH.
+    @return True if a pin woke the device, False for any other wakeup cause.
+*/
+bool SleepHardware::GetWakePin(uint8_t *pin, bool *level) {
+#ifdef ARDUINO_ARCH_ESP32
+  // ESP32-C3/C5/C6 wake on GPIO, the others on ext0, RegisterExt0Wakeup()
+  // arms either. It stored the pin and level in RTC memory, which also
+  // survives deep sleep.
+  if (_wakeup_cause != ESP_SLEEP_WAKEUP_EXT0 &&
+      _wakeup_cause != ESP_SLEEP_WAKEUP_GPIO)
+    return false;
+  int32_t pin_num = WsPinNameToNum(ext0_config_rtc.pin);
+  if (pin_num == WS_PIN_INVALID)
+    return false;
+  *pin = (uint8_t)pin_num;
+  *level = ext0_config_rtc.level;
+  return true;
+#else
+  // The RP2350's wakeup cause isn't tracked
+  (void)pin;
+  (void)level;
+  return false;
 #endif
 }
 
@@ -166,7 +210,7 @@ void SleepHardware::CalculateSleepDuration() {
   struct timeval now;
   gettimeofday(&now, NULL);
   _sleep_time = (now.tv_sec - sleep_enter_time.tv_sec) +
-                (now.tv_usec - sleep_enter_time.tv_usec) / TEN_SECONDS_IN_US;
+                (now.tv_usec - sleep_enter_time.tv_usec) / ONE_SECOND_IN_US;
 
   // Update sleep cycle count
   sleep_cycles += 1;
@@ -185,6 +229,22 @@ void SleepHardware::CalculateSleepDuration() {
     @return The sleep duration in seconds.
 */
 int SleepHardware::GetSleepDurationSecs() { return _sleep_time; }
+
+/*!
+    @brief  Stores the configured timer wakeup duration, so a failed wake
+            can sleep again for the same time.
+    @param  duration_secs
+            Timer wakeup duration, in seconds. 0 when no timer is armed.
+*/
+void SleepHardware::StoreTimerDuration(uint32_t duration_secs) {
+  timer_duration_rtc = duration_secs;
+}
+
+/*!
+    @brief  Returns the last configured timer wakeup duration.
+    @return The timer wakeup duration in seconds, 0 if no timer is armed.
+*/
+uint32_t SleepHardware::GetTimerDuration() { return timer_duration_rtc; }
 
 /*!
     @brief  Sets the sleep enter time before entering sleep mode.
@@ -228,45 +288,44 @@ bool SleepHardware::RegisterRTCTimerWakeup(uint64_t duration) {
             The GPIO pin name as a string (e.g. "D5", "A0", "5").
     @param  pin_level
             The GPIO level to trigger wakeup (true for HIGH, false for LOW).
-    @param  pin_pull
-            Whether to enable internal pull resistors (true to enable, false for
-   none).
+    @param  pull_direction
+            Internal pull resistor to enable, taken from the component that
+            owns the pin: D_INPUT_PULL_UP, D_INPUT_PULL_DOWN, or D_INPUT (no
+            pull).
     @return True if the wakeup source was successfully registered, False
    otherwise.
 */
 bool SleepHardware::RegisterExt0Wakeup(const char *pin_name, bool pin_level,
-                                       bool pin_pull) {
+                                       ws_digital_Direction pull_direction) {
   esp_err_t rc;
   if (!pin_name) {
     WS_DEBUG_PRINTLN("[sleep] ERROR: pin_name is null");
     return false;
   }
 
-  const char *numeric = pin_name;
-  if ((pin_name[0] == 'D' || pin_name[0] == 'A') && pin_name[1] != '\0') {
-    numeric = pin_name + 1;
-  }
-
-  char *endptr = nullptr;
-  long pin_num = strtol(numeric, &endptr, 10);
-  if (endptr == numeric || pin_num < 0) {
+  // Resolve the pin name the same way the Digital/Analog controllers do
+  int32_t pin_num = WsPinNameToNum(pin_name);
+  if (pin_num == WS_PIN_INVALID) {
     WS_DEBUG_PRINTLN("[sleep] ERROR: Invalid pin name for ext0 wakeup");
     return false;
   }
   gpio_num_t pin = (gpio_num_t)pin_num;
 
-#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6)
-  // Configure pull resistor
-  if (pin_pull) {
-    if (pin_level) {
-      // Waking on HIGH, pull DOWN to keep inactive
-      gpio_pullup_dis(pin);
-      gpio_pulldown_en(pin);
-    } else {
-      // Waking on LOW, pull UP to keep inactive
-      gpio_pulldown_dis(pin);
-      gpio_pullup_en(pin);
-    }
+  // KNOWN LIMITATION (adafruit/Adafruit_Wippersnapper_Arduino#1240): ext0
+  // and GPIO wakeups are level triggered, so a pin already at its wake level
+  // when the device sleeps (e.g. a door left open) wakes it at once. In deep
+  // sleep each wake is a reboot, so it loops through WiFi and a checkin every
+  // few seconds until the pin changes. Not handled yet, see the issue.
+
+#if defined(CONFIG_IDF_TARGET_ESP32C3) ||                                      \
+    defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
+  // Configure pull resistor to match the owning component's configuration
+  if (pull_direction == ws_digital_Direction_D_INPUT_PULL_UP) {
+    gpio_pulldown_dis(pin);
+    gpio_pullup_en(pin);
+  } else if (pull_direction == ws_digital_Direction_D_INPUT_PULL_DOWN) {
+    gpio_pullup_dis(pin);
+    gpio_pulldown_en(pin);
   } else {
     gpio_pullup_dis(pin);
     gpio_pulldown_dis(pin);
@@ -310,17 +369,14 @@ bool SleepHardware::RegisterExt0Wakeup(const char *pin_name, bool pin_level,
 #else
   // Standard ESP32, S2, S3 - use RTC GPIO wakeup
 
-  // Configure pull resistor using RTC GPIO API
-  if (pin_pull) {
-    if (pin_level) {
-      // Waking on HIGH, pull DOWN to keep inactive
-      rtc_gpio_pullup_dis(pin);
-      rtc_gpio_pulldown_en(pin);
-    } else {
-      // Waking on LOW, pull UP to keep inactive
-      rtc_gpio_pulldown_dis(pin);
-      rtc_gpio_pullup_en(pin);
-    }
+  // Configure pull resistor using RTC GPIO API, matching the owning
+  // component's configuration
+  if (pull_direction == ws_digital_Direction_D_INPUT_PULL_UP) {
+    rtc_gpio_pulldown_dis(pin);
+    rtc_gpio_pullup_en(pin);
+  } else if (pull_direction == ws_digital_Direction_D_INPUT_PULL_DOWN) {
+    rtc_gpio_pullup_dis(pin);
+    rtc_gpio_pulldown_en(pin);
   } else {
     rtc_gpio_pullup_dis(pin);
     rtc_gpio_pulldown_dis(pin);
@@ -333,7 +389,55 @@ bool SleepHardware::RegisterExt0Wakeup(const char *pin_name, bool pin_level,
   }
 #endif
 
+  // Persist the ext0 config so HandleNetFSMFailure() can re-arm this same
+  // wakeup source after a network failure
+  strncpy(ext0_config_rtc.pin, pin_name, sizeof(ext0_config_rtc.pin) - 1);
+  ext0_config_rtc.pin[sizeof(ext0_config_rtc.pin) - 1] = '\0';
+  ext0_config_rtc.level = pin_level;
+  ext0_pull_direction_rtc = pull_direction;
+
   return true;
+}
+
+/*!
+    @brief  Retrieves the pin name from the last ext0 wakeup config that was
+            successfully armed, stored in RTC memory.
+    @return The stored ext0 pin name, or nullptr if ext0 was never configured.
+*/
+const char *SleepHardware::GetEspSleepExt0PinName() {
+  if (ext0_config_rtc.pin[0] == '\0') {
+    WS_DEBUG_PRINTLN("[sleep] No stored ext0 pin name found in RTC memory");
+    return nullptr;
+  }
+  WS_DEBUG_PRINT("[sleep] Retrieved ext0 pin name from RTC memory: ");
+  WS_DEBUG_PRINTLNVAR(ext0_config_rtc.pin);
+  return ext0_config_rtc.pin;
+}
+
+/*!
+    @brief  Forgets the stored ext0 wakeup config, so GetEspSleepExt0PinName()
+            returns nullptr until RegisterExt0Wakeup() arms a pin again.
+*/
+void SleepHardware::ClearEspSleepExt0() {
+  memset(&ext0_config_rtc, 0, sizeof(ext0_config_rtc));
+  ext0_pull_direction_rtc = ws_digital_Direction_D_INPUT;
+}
+
+/*!
+    @brief  Retrieves the wakeup level from the last ext0 wakeup config that was
+            successfully armed, stored in RTC memory.
+    @return The stored ext0 wakeup level (True for HIGH, False for LOW).
+*/
+bool SleepHardware::GetEspSleepExt0Level() { return ext0_config_rtc.level; }
+
+/*!
+    @brief  Retrieves the pull resistor direction from the last ext0 wakeup
+            pin that was successfully armed, stored in RTC memory.
+    @return The stored ext0 pull direction (D_INPUT_PULL_UP,
+            D_INPUT_PULL_DOWN, or D_INPUT for no pull).
+*/
+ws_digital_Direction SleepHardware::GetEspSleepExt0PullDirection() {
+  return ext0_pull_direction_rtc;
 }
 #endif // ARDUINO_ARCH_ESP32
 
@@ -344,7 +448,11 @@ bool SleepHardware::RegisterExt0Wakeup(const char *pin_name, bool pin_level,
 void SleepHardware::ReenableExternalComponents() {
 #if defined(NEOPIXEL_POWER)
   pinMode(NEOPIXEL_POWER, OUTPUT);
+#ifndef ARDUINO_MAGTAG29_ESP32S2
   digitalWrite(NEOPIXEL_POWER, HIGH);
+#else
+  digitalWrite(NEOPIXEL_POWER, LOW);
+#endif
 #endif
 
 #if defined(TFT_POWER)
@@ -360,8 +468,19 @@ void SleepHardware::ReenableExternalComponents() {
   digitalWrite(TFT_I2C_POWER, HIGH);
 #elif defined(NEOPIXEL_I2C_POWER)
   pinMode(NEOPIXEL_I2C_POWER, OUTPUT);
+#ifndef PIN_I2C_POWER_INVERTED
+  digitalWrite(NEOPIXEL_I2C_POWER, HIGH);
+#else
   digitalWrite(NEOPIXEL_I2C_POWER, LOW);
 #endif
+#endif
+
+  // Re-create the status pixel only if DisableExternalComponents() released
+  // it, otherwise a component owns its pin
+  if (_released_status_pixel) {
+    initStatusLED();
+    _released_status_pixel = false;
+  }
 }
 
 /*!
@@ -374,7 +493,12 @@ void SleepHardware::DisableExternalComponents() {
   digitalWrite(TFT_POWER, LOW);
 #endif
 
-  ReleaseStatusPixel();
+  // Release the status pixel, unless a component already owns its pin
+  if (Ws->lockStatusNeoPixelV2 || Ws->lockStatusDotStarV2 ||
+      Ws->lockStatusLEDV2) {
+    ReleaseStatusPixel();
+    _released_status_pixel = true;
+  }
 
 #if defined(NEOPIXEL_POWER)
   pinMode(NEOPIXEL_POWER, OUTPUT);
@@ -392,8 +516,15 @@ void SleepHardware::DisableExternalComponents() {
   pinMode(TFT_I2C_POWER, OUTPUT);
   digitalWrite(TFT_I2C_POWER, LOW);
 #elif defined(NEOPIXEL_I2C_POWER)
-  pinMode(NEOPIXEL_I2C_POWER, OUTPUT);
-  digitalWrite(NEOPIXEL_I2C_POWER, LOW);
+  // Keep the shared NeoPixel/I2C rail powered during light sleep
+  if (GetSleepMode() == ws_sleep_SleepMode_S_DEEP) {
+    pinMode(NEOPIXEL_I2C_POWER, OUTPUT);
+#ifndef PIN_I2C_POWER_INVERTED
+    digitalWrite(NEOPIXEL_I2C_POWER, LOW);
+#else
+    digitalWrite(NEOPIXEL_I2C_POWER, HIGH);
+#endif
+  }
 #endif
 }
 

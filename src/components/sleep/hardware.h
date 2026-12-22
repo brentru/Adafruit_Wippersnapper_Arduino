@@ -15,8 +15,6 @@
 #ifndef WS_SLEEP_HARDWARE_H
 #define WS_SLEEP_HARDWARE_H
 
-#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
-
 #ifdef ARDUINO_ARCH_ESP32
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
@@ -29,6 +27,7 @@
 #endif
 
 #include "wippersnapper.h"
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
 
 /*!
     @brief  Interface for interacting with hardware's sleep functionality.
@@ -42,15 +41,23 @@ public:
   const char *GetWakeupReasonName();
 #ifdef ARDUINO_ARCH_ESP32
   bool RegisterRTCTimerWakeup(uint64_t duration);
-  bool RegisterExt0Wakeup(const char *pin_name, bool pin_level, bool pin_pull);
+  bool RegisterExt0Wakeup(const char *pin_name, bool pin_level,
+                          ws_digital_Direction pull_direction);
   esp_sleep_source_t GetEspSleepSource();
+  const char *GetEspSleepExt0PinName();
+  void ClearEspSleepExt0();
+  bool GetEspSleepExt0Level();
+  ws_digital_Direction GetEspSleepExt0PullDirection();
 #endif
   ws_sleep_SleepMode GetSleepMode();
   void SetSleepMode(ws_sleep_SleepMode mode);
   void CalculateSleepDuration();
   int GetSleepDurationSecs();
+  void StoreTimerDuration(uint32_t duration_secs);
+  uint32_t GetTimerDuration();
   void SetSleepEnterTime();
   void GetSleepWakeupCause();
+  bool GetWakePin(uint8_t *pin, bool *level);
   // Storage API for RTC timestamps
   uint32_t GetPrvSoftRtcCounter();
   void StoreSoftRtcCounter(uint32_t counter);
@@ -61,6 +68,8 @@ public:
 
 private:
   int _sleep_time; ///< Time spent sleeping, in seconds
+  bool _released_status_pixel =
+      false; ///< True if DisableExternalComponents() released the status pixel
 #ifdef ARDUINO_ARCH_ESP32
   esp_sleep_source_t
       _wakeup_cause; ///< Sleep wakeup cause, obtained during class construction
