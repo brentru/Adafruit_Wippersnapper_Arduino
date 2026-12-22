@@ -51,6 +51,10 @@ on:
         description: "Build the firmware from this ref (branch, tag or SHA); blank = this run's ref"
         required: false
         default: ""
+      firmware_release:
+        description: "Flash this release's prebuilt asset instead of building (tag, e.g. 2.0.0-beta.1; from firmware_repo, blank = adafruit/Adafruit_Wippersnapper_Arduino). api or nightly only: a release build prints scanned SSIDs, which system tests would put in the public log"
+        required: false
+        default: ""
   pull_request:
   release:
     types: [published]
@@ -75,12 +79,19 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           INPUT_SUITE: ${{ inputs.suite }}
+          FIRMWARE_RELEASE: ${{ inputs.firmware_release }}
         run: |
           case "$EVENT" in
             workflow_dispatch) suite="${INPUT_SUITE:-api}" ;;
             release)           suite=full ;;
             *)                 suite=api ;;
           esac
+          # A release build has no WS_HIL_BUILD: system tests would log the
+          # SSIDs it scans, publicly
+          if [ -n "$FIRMWARE_RELEASE" ] && [ "$suite" = full ]; then
+            echo "::error::firmware_release runs api or nightly only: a release build prints scanned SSIDs, which the system tests would put in the public log"
+            exit 1
+          fi
           echo "suite=$suite"
           echo "suite=$suite" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
@@ -113,6 +124,8 @@ jobs:
   build:
     name: 🏗️${{ matrix.board }}
     needs: hil-matrix
+    # firmware_release flashes a release's asset instead (release-firmware)
+    if: ${{ !inputs.firmware_release }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -285,14 +298,68 @@ jobs:
             hil-fw/*.combined.bin
             hil-fw/*.partitions.bin
 
+  # firmware_release: the release's prebuilt asset for each board, uploaded
+  # as the same hil-firmware-<board> artifact the build job makes, so
+  # hil-test flashes it unchanged.
+  release-firmware:
+    name: 📦${{ matrix.board }} (${{ inputs.firmware_release }})
+    needs: hil-matrix
+    if: ${{ inputs.firmware_release }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.hil-matrix.outputs.matrix) }}
+    steps:
+      - name: Download the release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ inputs.firmware_repo || 'adafruit/Adafruit_Wippersnapper_Arduino' }}
+          TAG: ${{ inputs.firmware_release }}
+          BOARD: ${{ matrix.board }}
+        run: |
+          asset="wippersnapper.$BOARD.littlefs.$TAG.zip"
+          gh release download "$TAG" -R "$RELEASE_REPO" -p "$asset" -D release
+          mkdir hil-fw
+          unzip -j "release/$asset" '*.combined.bin' '*.partitions.bin' -d hil-fw
+          # Exactly one of each, named for this board and tag
+          for kind in combined partitions; do
+            n=$(ls hil-fw/*."$kind".bin | wc -l)
+            [ "$n" = 1 ] || { echo "::error::$asset has $n *.$kind.bin"; exit 1; }
+          done
+          ls hil-fw/wippersnapper."$BOARD".littlefs."$TAG".combined.bin \
+            || { echo "::error::$asset's combined.bin isn't named for $BOARD $TAG"; exit 1; }
+          # The image itself carries the release's version
+          grep -qaF "$TAG" hil-fw/*.combined.bin \
+            || { echo "::error::$asset's combined.bin doesn't contain $TAG"; exit 1; }
+          sha256sum hil-fw/*
+          {
+            echo "Release firmware: \`$RELEASE_REPO@$TAG\` ($asset)"
+            echo '```'; sha256sum hil-fw/*; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload HIL firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: hil-firmware-${{ matrix.board }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            hil-fw/*.combined.bin
+            hil-fw/*.partitions.bin
+
   hil-test:
     name: 🧪HIL ${{ matrix.board }} (${{ needs.hil-matrix.outputs.suite }})
-    # Flashes this run's build. needs waits for the whole build matrix, so
-    # one board's failed build skips HIL for every board.
-    needs: [hil-matrix, build]
+    # Flashes this run's build, or with firmware_release the release's
+    # asset. needs waits for the whole build matrix, so one board's failed
+    # build skips HIL for every board.
+    needs: [hil-matrix, build, release-firmware]
     # Only the brentru fork has the ws-hil-01 runner, and fork PRs must not
-    # run their code on it.
+    # run their code on it. One of build and release-firmware is skipped, so
+    # this checks the other succeeded.
     if: >-
+      !cancelled() && needs.hil-matrix.result == 'success' &&
+      (needs.build.result == 'success' ||
+       needs.release-firmware.result == 'success') &&
       github.repository == 'brentru/Adafruit_Wippersnapper_Arduino' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
@@ -395,9 +462,17 @@ jobs:
           name: hil-firmware-${{ matrix.board }}
           path: ${{ env.FIRMWARE_DIR }}
       - name: Show flashed firmware
+        env:
+          FIRMWARE_RELEASE: ${{ inputs.firmware_release }}
         run: |
           ls -l "$FIRMWARE_DIR"
+          sha256sum "$FIRMWARE_DIR"/*
           echo "Firmware: \`$(basename "$FIRMWARE_DIR"/*.combined.bin)\`" >> "$GITHUB_STEP_SUMMARY"
+          # firmware_release: make sure it's the release's image being flashed
+          if [ -n "$FIRMWARE_RELEASE" ]; then
+            ls "$FIRMWARE_DIR"/*."$FIRMWARE_RELEASE".combined.bin \
+              || { echo "::error::the firmware to flash isn't $FIRMWARE_RELEASE's"; exit 1; }
+          fi
       - name: Set up HIL venv
         id: venv
         working-directory: hil
