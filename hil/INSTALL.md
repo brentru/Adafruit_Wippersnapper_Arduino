@@ -69,13 +69,14 @@ The HIL Host includes its own MQTT broker (ProtoMQ). It is designed to act exact
 tests that touch the whole stack, run in the order listed: protobuf bundle
 version, WiFi, MQTT, checkin, every component added at once), `api_tests` (component behaviour over the
 API) and `system_tests` (provisioning, network and MQTT failure handling).
-CI runs smoke first and skips the rest if it fails; then api, then system.
+CI runs smoke first, then api, then system, and stops at the first test
+step that fails: the steps after it are skipped.
 CI runs api as one step per component group (`API_GROUPS` in
 `firmware/conftest.py`): `core` (checkin, components), `io` (digital, analog,
 pwm, servo), `i2c`, `sleep`, `peripherals` (uart, ds18x20, pixels,
 mqtt_buffers) and `other` (any api test in none of them, normally empty).
 Each group flashes the board once and has its own result, JUnit file and
-re-run.
+re-run; a failing group skips the groups (and system) after it.
 `nightly_tests` (one test per component) are the nightly canary:
 `nightly-hil.yml` (on the default branch) dispatches `build-hil.yml` with
 `suite=nightly` every night, building the latest `adafruit/migrate-api-v2`.
