@@ -12,6 +12,7 @@ Fixture chain:
                                                 -> protomq (function)
     board, serial, device_uid, protomq -> checkin (function)
     board (session) -> probe (function)
+    network_creds (session) -> access_point (function)
 
 Every system test starts from a clean chip: flashed_board erases the whole
 flash (firmware, NVS, filesystem), then flashes the firmware and a LittleFS
@@ -128,6 +129,10 @@ before every power change or flash:
 The i2c_bus probe lists the devices wired to the DUT's I2C port (the
 i2cPortId in definition.json): the i2c_devices fixture gives their
 addresses, and i2c_address_space the port's pins as an i2c AddressSpace.
+
+The access_point fixture takes the DUT's WiFi network down and up. The AP
+runs on this host and is the same for every board, so it's AP_SSID here,
+not in the board entry (see hil_ap.py).
 """
 
 import copy
@@ -145,6 +150,7 @@ import pytest
 FIRMWARE_DIR = Path(__file__).resolve().parent
 HIL_DIR = FIRMWARE_DIR.parent
 sys.path.insert(0, str(HIL_DIR))
+import hil_ap  # noqa: E402
 import hil_board_utils  # noqa: E402
 import hil_camera as _hil_camera  # noqa: E402
 import hil_probe  # noqa: E402
@@ -774,6 +780,33 @@ def network_creds():
     """The valid WiFi credentials, from $HIL_WIFI_*."""
     return NetworkCreds(ssid=_env("HIL_WIFI_SSID"),
                         password=_env("HIL_WIFI_PASSWORD", allow_empty=True))
+
+
+# The access point on this host that the DUT joins. The same name is in
+# setup/install-hw-access.sh.
+AP_SSID = "ws-hil"
+
+
+@pytest.fixture
+def access_point(network_creds):
+    """A hil_ap.AccessPoint for the DUT's WiFi network, up when the test
+    starts and brought back up when it ends. Skips the test if this host
+    isn't set up to switch it."""
+    try:
+        if not hil_ap.installed():
+            pytest.skip(f"the AP units aren't installed: {hil_ap.INSTALL_HINT}")
+        if network_creds.ssid != AP_SSID:
+            pytest.fail(f"$HIL_WIFI_SSID isn't {AP_SSID!r}: the DUT is on "
+                        "another network, so switching the AP wouldn't "
+                        "disconnect it", pytrace=False)
+        ap = hil_ap.AccessPoint(AP_SSID)
+        ap.up()
+    except hil_ap.AccessPointError as e:
+        pytest.fail(str(e), pytrace=False)
+    try:
+        yield ap
+    finally:
+        ap.up()
 
 
 @pytest.fixture(scope="session")

@@ -6,7 +6,8 @@
 #   sudo hil/setup/test-hw-access.sh [--no-disrupt] [--esptool PATH] \
 #        [--service-test PATH] [--service-installer PATH] <hil-boards.json> <install-hw-access.sh>
 #
-#   --no-disrupt        skip T5 (power-cycles each DUT's hub port)
+#   --no-disrupt        skip T5 (power-cycles each DUT's hub port) and T10.1 (switches the
+#                       DUT's WiFi access point off and on)
 #   --esptool PATH      esptool to run as runner (default: ~runner/.local/bin/esptool, else
 #                       esptool on runner's PATH)
 #   --service-test PATH    RUN-2 acceptance test (default: test-runner-service.sh next to this script)
@@ -540,6 +541,39 @@ while IFS=$'\t' read -r _ BOARD CHIP FBAUD RBAUD HUB PORT AUTORESET FWDIR USBDEV
     }
     check T8 "[$BOARD] runner can read firmware_dir" t8
 done < <(boards)
+
+# ---------- T10 access point ----------
+
+if [ ! -e /etc/systemd/system/hil-ap-up.service ]; then
+    skip_ok T10 "access point switching" "not installed: no AP profile on this host"
+else
+    t10_1() {
+        local dir out
+        for dir in down up; do
+            out="$(runas systemctl --no-ask-password start "hil-ap-$dir.service" 2>&1)" && continue
+            DETAIL="$dir: $out"
+            systemctl start hil-ap-up.service  # as root: don't leave the AP down
+            return 1
+        done
+    }
+    if [ $NO_DISRUPT -eq 1 ]; then skip_ok T10.1 "runner switches the AP off and on" "--no-disrupt (requested)"
+    elif job_running; then skip T10.1 "runner switches the AP off and on" "a job is running"
+    else check T10.1 "runner switches the AP off and on" t10_1; fi
+
+    t10_2() { # reads the permission; changes no connection
+        local got
+        got="$(runas nmcli -t -f PERMISSION,VALUE general permissions | sed -n 's/^org\.freedesktop\.NetworkManager\.network-control://p')"
+        [ -n "$got" ] || { DETAIL="cannot read runner's NetworkManager permissions"; return 1; }
+        [ "$got" != yes ] || { DETAIL="network-control is granted"; return 1; }
+        DETAIL="network-control: $got"
+    }
+    check T10.2 "runner cannot switch other connections (e.g. the host's uplink)" t10_2
+
+    t10_3() { # stopping a finished oneshot would do nothing, but must be refused
+        ! runas systemctl --no-ask-password stop hil-ap-up.service 2>/dev/null
+    }
+    check T10.3 "runner can only start the AP units" t10_3
+fi
 
 # ---------- T9 RUN-2 intact ----------
 

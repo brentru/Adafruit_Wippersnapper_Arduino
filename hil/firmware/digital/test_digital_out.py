@@ -11,27 +11,11 @@ Exercises:
 
 import pytest
 
-from dio_helpers import CHECKIN_TIMEOUT, remove
+from dio_helpers import add_output, remove
 
 # How long the DUT's pin may take to reach a written value, read by the
 # probe, from entering expect_digitalout_transition().
 PIN_TRANSITION_TIMEOUT = 2
-
-
-def _add_output(serial, protomq, uid, pin, value=None):
-    """Send a digital.Add for pin as an output, with value as its initial
-    write if given, leaving the sample mode, period and inversion empty,
-    and expect the DUT to add it."""
-    add = {"pin": pin, "gpioDirection": "D_OUTPUT"}
-    if value is not None:
-        add["write"] = {"pin": pin, "value": {"boolValue": value}}
-    protomq.publish(uid, {"digital": {"add": add}})
-    protomq.expect_b2d_message(uid, "digital.add", match=add, timeout=5)
-
-    # DUT adds the pin as an output (D_OUTPUT = 3)
-    serial.expect(r"^\[digital\] Added new pin:$", timeout=CHECKIN_TIMEOUT)
-    serial.expect(rf"^Pin Name: {pin.lstrip('D')}$", timeout=5)
-    serial.expect(r"^Direction: 3$", timeout=5)
 
 
 @pytest.mark.parametrize("secrets_name", ["good"], indirect=True)
@@ -41,7 +25,7 @@ def test_digital_add_output(board, board_definition, secrets_name,
     # DUT checks in, then the broker sends the digital.Add for D14 once
     # the DUT is fully checked in
     uid = checkin()
-    _add_output(serial, protomq, uid, "D14")
+    add_output(serial, protomq, uid, "D14")
 
 
 def _write(serial, protomq, probe, uid, pin, value):
@@ -65,7 +49,7 @@ def test_digital_write_output_low_high(board, board_definition, secrets_name,
     # --- Arrange ------------------------------------------------------
     # DUT checks in and adds D14 as an output, which starts low
     uid = checkin()
-    _add_output(serial, protomq, uid, "D14")
+    add_output(serial, protomq, uid, "D14")
 
     # --- Act / Assert -------------------------------------------------
     # D14 goes low -> high
@@ -80,7 +64,7 @@ def test_digital_write_output_high_low(board, board_definition, secrets_name,
     # DUT checks in and adds D14 as an output, which starts low, then the
     # broker drives it high
     uid = checkin()
-    _add_output(serial, protomq, uid, "D14")
+    add_output(serial, protomq, uid, "D14")
     _write(serial, protomq, probe, uid, "D14", True)
 
     # --- Act / Assert -------------------------------------------------
@@ -97,7 +81,7 @@ def test_digital_add_output_initial_high(board, board_definition, secrets_name,
     # then D14 reads high: after reset GPIO14 is an input with its weak
     # pull-up on
     uid = checkin()
-    _add_output(serial, protomq, uid, "D14")
+    add_output(serial, protomq, uid, "D14")
 
     # --- Act / Assert -------------------------------------------------
     # The probe checks D14 is low and samples it while the broker re-adds
@@ -105,7 +89,7 @@ def test_digital_add_output_initial_high(board, board_definition, secrets_name,
     # applies to the new pin (initial_value), then expects it to go high
     with probe.expect_digitalout_transition(
             "D14", False, True, timeout=PIN_TRANSITION_TIMEOUT):
-        _add_output(serial, protomq, uid, "D14", value=True)
+        add_output(serial, protomq, uid, "D14", value=True)
 
 
 @pytest.mark.parametrize("secrets_name", ["good"], indirect=True)
@@ -115,7 +99,7 @@ def test_digital_add_write_remove(board, board_definition, secrets_name,
     # --- Arrange ------------------------------------------------------
     # DUT checks in, adds D14 as an output and the broker drives it high
     uid = checkin()
-    _add_output(serial, protomq, uid, "D14")
+    add_output(serial, protomq, uid, "D14")
     _write(serial, protomq, probe, uid, "D14", True)
 
     # --- Act / Assert -------------------------------------------------
@@ -131,7 +115,7 @@ def test_digital_add_write_remove_write(board, board_definition, secrets_name,
     # DUT checks in, adds D14 as an output, the broker drives it high and
     # then removes it
     uid = checkin()
-    _add_output(serial, protomq, uid, "D14")
+    add_output(serial, protomq, uid, "D14")
     _write(serial, protomq, probe, uid, "D14", True)
     remove(serial, protomq, uid, "D14")
 

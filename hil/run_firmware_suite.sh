@@ -40,6 +40,12 @@ else
   echo "::warning::$creds not found; tests that need credentials will fail"
 fi
 
+# A job killed during a WiFi drop test leaves the DUT's access point down
+if systemctl cat hil-ap-up.service >/dev/null 2>&1; then
+  systemctl --no-ask-password start hil-ap-up.service \
+    || echo "::warning::cannot bring the DUT's WiFi access point up"
+fi
+
 fw_args=()
 if [ -n "${FIRMWARE_DIR:-}" ]; then
   fw_args=(--firmware-dir "$FIRMWARE_DIR")
