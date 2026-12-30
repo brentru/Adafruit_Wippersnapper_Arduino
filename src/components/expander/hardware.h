@@ -2,7 +2,7 @@
  * @file src/components/expander/hardware.h
  *
  * Base class hardware abstraction for WipperSnapper's I/O expander
- * component. Mirrors the Arduino/Wiring GPIO API so that digitalIO
+ * component. Mirrors the Arduino/Wiring GPIO API so that digital
  * can treat expander pins the same as native pins.
  *
  * Adafruit invests time and resources providing this open source code,
@@ -77,7 +77,8 @@ public:
 
   /*!  @brief  Writes an analog (PWM) value to a pin on the expander.
        @param  pin   The pin number.
-       @param  value The PWM value. */
+       @param  value The PWM duty cycle, 0-65535 (16-bit, the broker's
+                     pwm.Write range); drivers scale it to their hardware. */
   virtual void analogWrite(uint8_t pin, uint16_t value) {};
 
   /*!  @brief  Applies a gain setting to the expander.

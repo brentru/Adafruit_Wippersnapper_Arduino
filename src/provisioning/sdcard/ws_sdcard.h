@@ -56,6 +56,9 @@ public:
   void end();
   bool isSDCardInitialized() { return is_mode_offline; }
   bool parseConfigFile();
+#if defined(ARDUINO_ARCH_ESP32) || defined(ARDUINO_ARCH_RP2350)
+  bool ApplySleepConfig();
+#endif
   bool CreateNewLogFile();
   bool isModeOffline() { return is_mode_offline; }
   uint32_t getHeartbeatIntervalMs();
@@ -100,11 +103,11 @@ private:
                            const JsonObject &pin_config, int run_duration);
 #endif
   ws_sensor_Type ParseSensorType(const char *sensor_type);
-  bool ParseDigitalIOAdd(ws_digitalio_Add &msg_DigitalIOAdd, const char *pin,
-                         float period, bool value, const char *sample_mode,
-                         const char *direction, const char *pull);
-  bool ParseAnalogInAdd(ws_analogin_Add &msg_AnalogInAdd, const char *pin,
-                        float period, const char *mode);
+  bool ParseDigitalAdd(ws_digital_Add &msg_DigitalAdd, const char *pin,
+                       float period, bool value, const char *sample_mode,
+                       const char *direction, const char *pull);
+  bool ParseAnalogAdd(ws_analog_Add &msg_AnalogAdd, const char *pin,
+                      float period, const char *mode);
   bool ParseDS18X20Add(ws_ds18x20_Add &msg_DS18X20Add, const char *pin,
                        int resolution, float period, int num_sensors,
                        const char *sensor_type_1, const char *sensor_type_2);
@@ -144,6 +147,8 @@ private:
   uint32_t _soft_rtc_counter; ///< Holds the counter for a "soft rtc"
   bool _use_test_data;        ///< True if sample data is being used for testing
   bool _is_battery_low;       ///< True if battery < LOW_SD_WRITE_BATT_THRESH
+  bool _has_sleep_config = false; ///< True if config.json held a sleep config
+                                  ///< that ApplySleepConfig() must apply
 };
 extern wippersnapper *Ws;
 #endif // WS_SDCARD_H

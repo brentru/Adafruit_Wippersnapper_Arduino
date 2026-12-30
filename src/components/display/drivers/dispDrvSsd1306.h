@@ -7,7 +7,7 @@
  * please support Adafruit and open-source hardware by purchasing
  * products from Adafruit!
  *
- * Copyright (c) Brent Rubell for Adafruit Industries 2025
+ * Copyright (c) Brent Rubell for Adafruit Industries 2025-2026
  *
  * MIT license, all text here must be included in any redistribution.
  *
@@ -48,7 +48,8 @@ public:
   */
   ~dispDrvSsd1306() {
     if (_display != nullptr) {
-      _display->ssd1306_command(SSD1306_DISPLAYOFF);
+      if (!_skip_shutdown)
+        setPower(false);
       delete _display;
       _display = nullptr;
     }
@@ -59,15 +60,20 @@ public:
       @returns  True if initialized successfully, False otherwise.
   */
   bool begin() override {
+    // Adafruit_SSD1306::begin() only fails on an allocation error, so check
+    // that a display answers before reporting it as added
+    _i2c->beginTransmission((uint8_t)_address);
+    if (_i2c->endTransmission() != 0)
+      return false;
+
     // Attempt to create and allocate a SSD1306 obj.
-    if (strcasecmp(_panel, "128x32featherwing") == 0) {
-      // FeatherWing needs swapped w/h ctor args
-      _display = new Adafruit_SSD1306(_height, _width, _i2c);
-    } else {
-      _display = new Adafruit_SSD1306(_width, _height, _i2c);
-    }
+    // NOTE: The 128x32 FeatherWing is a plain 128x32 panel. Only the SH1107
+    // 128x64 FeatherWing needs its w/h swapped.
+    _display = new Adafruit_SSD1306(_width, _height, _i2c);
     if (!_display->begin(SSD1306_SWITCHCAPVCC, _address))
       return false;
+    // Apply rotation (0-3, 90deg clockwise increments)
+    _display->setRotation(_rotation);
     // Clear the buffer
     _display->clearDisplay();
     // Configure the text size and color
@@ -136,6 +142,21 @@ public:
       _display->print(message[i]);
       _display->display();
     }
+  }
+
+  /*!
+      @brief    Turns the SSD1306 panel on or off. The panel keeps its RAM
+                while off, so turning it back on restores the last frame.
+      @param    on
+                  True to turn the panel on, False to turn it off.
+  */
+  void setPower(bool on) override {
+    if (_display == nullptr)
+      return;
+    if (on)
+      _display->ssd1306_command(SSD1306_DISPLAYON);
+    else
+      _display->ssd1306_command(SSD1306_DISPLAYOFF);
   }
 
 protected:
